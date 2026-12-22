@@ -24,7 +24,7 @@ set(CNETMOD_BUILD_BENCHMARKS OFF CACHE BOOL "" FORCE)
 set(CNETMOD_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(CNETMOD_BUILD_C_API OFF CACHE BOOL "" FORCE)
 set(CNETMOD_BUILD_PYTHON_BINDINGS OFF CACHE BOOL "" FORCE)
-set(CNETMOD_CPU_TARGET x86-64-v3 CACHE STRING "" FORCE)
+set(CNETMOD_CPU_TARGET native CACHE STRING "" FORCE)
 set(CNETMOD_ENABLE_THIN_LTO ON CACHE BOOL "" FORCE)
 
 set(HTTPARENA_PGO_MODE "OFF" CACHE STRING "PGO mode: OFF, GENERATE, or USE")
@@ -60,10 +60,15 @@ add_library(httparena_simdjson STATIC "${simdjson_singleheader}/simdjson.cpp")
 set_target_properties(httparena_simdjson PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_include_directories(httparena_simdjson SYSTEM PUBLIC "${simdjson_singleheader}")
 
+find_library(LIBDEFLATE_LIBRARY NAMES deflate libdeflate REQUIRED)
+find_library(BROTLIENC_LIBRARY NAMES brotlienc libbrotlienc REQUIRED)
+
 add_executable(cnetmod-httparena server.cpp)
 target_link_libraries(cnetmod-httparena PRIVATE
     cnetmod::grpc cnetmod::postgresql cnetmod::redis cnetmod::websocket
-    httparena_simdjson)
+    httparena_simdjson
+    "${LIBDEFLATE_LIBRARY}"
+    "${BROTLIENC_LIBRARY}")
 cnetmod_enable_mimalloc(cnetmod-httparena)
 
 add_executable(cnetmod-httparena-h3
@@ -73,11 +78,11 @@ cnetmod_enable_mimalloc(cnetmod-httparena-h3)
 
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(httparena_simdjson PRIVATE
-        -stdlib=libc++ -O3 -DNDEBUG -march=x86-64-v3 -mprefer-vector-width=128
+        -stdlib=libc++ -O3 -DNDEBUG -march=native
         -flto=thin)
     foreach(target cnetmod-httparena cnetmod-httparena-h3)
         target_compile_options(${target} PRIVATE
-            -O3 -DNDEBUG -march=x86-64-v3 -mprefer-vector-width=128
+            -O3 -DNDEBUG -march=native
             -flto=thin)
         target_link_options(${target} PRIVATE -flto=thin)
     endforeach()
