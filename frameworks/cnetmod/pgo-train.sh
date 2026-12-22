@@ -67,7 +67,7 @@ trap cleanup EXIT
 
 export LLVM_PROFILE_FILE="${PROF_DIR}/cnetmod-%p-%m.profraw"
 export CNETMOD_HTTP_WORKERS="${CNETMOD_PGO_WORKERS:-4}"
-export CNETMOD_QUIC_GSO=1
+export CNETMOD_QUIC_GSO=0
 
 "$SERVER_BIN" >/tmp/pgo_train_srv.log 2>&1 &
 SRV_PID=$!
