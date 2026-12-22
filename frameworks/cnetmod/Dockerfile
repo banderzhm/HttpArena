@@ -14,13 +14,13 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
         > /etc/apt/sources.list.d/apt.llvm.org.list \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
-        clang-23 libc++-23-dev libc++abi-23-dev lld-23 llvm-23 \
+        clang-23 libc++-23-dev libc++abi-23-dev libclang-rt-23-dev lld-23 llvm-23 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 RUN git clone --filter=blob:none \
         https://github.com/banderzhm/cnetmod.git /src/cnetmod \
-    && git -C /src/cnetmod checkout daa6c9829d31d464c986fb3713c2c3a822153c57 \
+    && git -C /src/cnetmod checkout fb0955d87238170012944e31f11a8bd21b26854d \
     && git -C /src/cnetmod submodule update --init --depth 1 \
         3rdparty/boringssl 3rdparty/mimalloc 3rdparty/pfr \
         3rdparty/simdjson 3rdparty/spdlog 3rdparty/stdexec
