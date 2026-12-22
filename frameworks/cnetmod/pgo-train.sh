@@ -34,7 +34,11 @@ for i in range(1, 51):
 with open("/data/dataset.json", "w") as f:
     json.dump(items, f)
 with open("/data/static/sample.txt", "wb") as f:
-    f.write(b"0123456789abcdef" * 1024)
+    raw = b"0123456789abcdef" * 1024
+    f.write(raw)
+import gzip
+with open("/data/static/sample.txt.gz", "wb") as f:
+    f.write(gzip.compress(raw, compresslevel=1))
 PY
     CLEANUP_DATA=1
 fi
@@ -106,6 +110,9 @@ def h1_worker(rounds):
         b"GET /json/25?m=3 HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n",
         b"GET /json/25?m=3 HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br\r\nConnection: keep-alive\r\n\r\n",
         b'POST /json?k=2 HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 112\r\nConnection: keep-alive\r\n\r\n{"version":4,"tags":["a","b","c","d"],"orders":[{"uid":482913077,"lines":[1,2,3]},{"uid":731004512,"lines":[]}]}',
+        b"GET /static/sample.txt HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        b"GET /static/sample.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n",
+        b"GET /static/sample.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: br\r\nConnection: keep-alive\r\n\r\n",
     ]
     for i in range(rounds):
         s.sendall(reqs[i % len(reqs)])
@@ -139,6 +146,7 @@ def h1_tls_worker(rounds):
         b"GET /json/50?m=2 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
         b"GET /json/10?m=4 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
         b"GET /baseline11?a=3&b=4 HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n",
+        b"GET /static/sample.txt HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n",
     ]
     for i in range(rounds):
         s.sendall(reqs[i % len(reqs)])
@@ -220,6 +228,7 @@ if [ -n "$H2LOAD_BIN" ]; then
     "$H2LOAD_BIN" -n 15000 -c 32 -m 32 -t 4 "http://127.0.0.1:8082/baseline2?a=1&b=2" >/dev/null 2>&1 || true
     "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 "http://127.0.0.1:8082/json/50?m=2" >/dev/null 2>&1 || true
     "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 "https://127.0.0.1:8443/baseline2?a=1&b=2" >/dev/null 2>&1 || true
+    "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 -H "Accept-Encoding: gzip" "https://127.0.0.1:8443/static/sample.txt" >/dev/null 2>&1 || true
 fi
 
 # Graceful shutdown so LLVM writes .profraw files via atexit

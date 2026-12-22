@@ -13,9 +13,11 @@ import std;
 import cnetmod.core.log;
 import cnetmod.core.net_init;
 import cnetmod.core.ssl;
+import cnetmod.coro.cancel;
 import cnetmod.coro.spawn;
 import cnetmod.coro.task;
 import cnetmod.coro.timer;
+import cnetmod.executor.async_op;
 import cnetmod.executor.pool;
 import cnetmod.io.io_context;
 import cnetmod.json;
@@ -1451,8 +1453,10 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
                  request.text(http::status::bad_request, "invalid delay");
                  co_return;
                }
-               co_await cn::async_sleep(request.io_ctx(),
-                                        std::chrono::milliseconds{delay});
+               if (delay > 0) {
+                 (void)co_await cn::async_timer_wait(
+                     request.io_ctx(), std::chrono::milliseconds{delay});
+               }
                respond_integer(request, delay);
              });
 
@@ -1626,7 +1630,8 @@ auto main() -> int {
   cn::server_context runtime{
       static_cast<unsigned>(processors.size()),
       1U,
-      {.enabled = true, .worker_processors = std::move(processors)}};
+      {.enabled = true, .worker_processors = std::move(processors)},
+      cn::io_context_options{.queue_depth = 4096U}};
   postgres_shards database{runtime};
   redis_cache cache{runtime};
 
