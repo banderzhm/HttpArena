@@ -60,15 +60,10 @@ add_library(httparena_simdjson STATIC "${simdjson_singleheader}/simdjson.cpp")
 set_target_properties(httparena_simdjson PROPERTIES CXX_SCAN_FOR_MODULES OFF)
 target_include_directories(httparena_simdjson SYSTEM PUBLIC "${simdjson_singleheader}")
 
-find_library(LIBDEFLATE_LIBRARY NAMES deflate libdeflate REQUIRED)
-find_library(BROTLIENC_LIBRARY NAMES brotlienc libbrotlienc REQUIRED)
-
 add_executable(cnetmod-httparena server.cpp)
 target_link_libraries(cnetmod-httparena PRIVATE
     cnetmod::grpc cnetmod::postgresql cnetmod::redis cnetmod::websocket
-    httparena_simdjson
-    "${LIBDEFLATE_LIBRARY}"
-    "${BROTLIENC_LIBRARY}")
+    httparena_simdjson)
 cnetmod_enable_mimalloc(cnetmod-httparena)
 
 add_executable(cnetmod-httparena-h3

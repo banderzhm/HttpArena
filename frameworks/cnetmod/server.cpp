@@ -1,12 +1,9 @@
 #include <cnetmod/config.hpp>
 #include <cnetmod/json.hpp>
-#include <brotli/encode.h>
-#include <libdeflate.h>
 #include <simdjson.h>
 #include <csignal>
 #ifdef __linux__
 #include <sched.h>
-#include <sys/stat.h>
 #endif
 
 import std;
@@ -24,6 +21,7 @@ import cnetmod.json;
 import cnetmod.protocol.grpc;
 import cnetmod.protocol.http;
 import cnetmod.protocol.http.middleware.compress;
+import cnetmod.protocol.http.static_files;
 import cnetmod.protocol.postgresql;
 import cnetmod.protocol.redis;
 import cnetmod.protocol.websocket;
@@ -847,312 +845,6 @@ void baseline(http::request_context &request) {
   return cnetmod::json::parse<std::vector<arena::item>>(source);
 }
 
-[[nodiscard]] auto accepts_encoding(std::string_view header,
-                                    std::string_view token) noexcept -> bool {
-  if (header.empty())
-    return false;
-  std::size_t pos = 0;
-  while (pos < header.size()) {
-    const auto comma = header.find(',', pos);
-    auto part = header.substr(pos, comma == std::string_view::npos
-                                       ? std::string_view::npos
-                                       : comma - pos);
-    while (!part.empty() && (part.front() == ' ' || part.front() == '\t'))
-      part.remove_prefix(1);
-    const auto semi = part.find(';');
-    auto name = part.substr(0, semi);
-    while (!name.empty() && (name.back() == ' ' || name.back() == '\t'))
-      name.remove_suffix(1);
-    if (name.size() == token.size()) {
-      bool match = true;
-      for (std::size_t i = 0; i < token.size(); ++i) {
-        const auto c = static_cast<unsigned char>(name[i]);
-        const auto lower =
-            (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
-        if (lower != token[i]) {
-          match = false;
-          break;
-        }
-      }
-      if (match) {
-        if (semi == std::string_view::npos)
-          return true;
-        const auto params = part.substr(semi + 1);
-        if (params.find("q=0") == std::string_view::npos ||
-            params.find("q=0.") != std::string_view::npos)
-          return true;
-      }
-    }
-    if (comma == std::string_view::npos)
-      break;
-    pos = comma + 1;
-  }
-  return false;
-}
-
-[[nodiscard]] auto compress_gzip_fast(std::string_view input,
-                                      std::string &output,
-                                      int level = 1) -> bool {
-  struct compressor_holder {
-    libdeflate_compressor *ptr{};
-    int lvl{};
-    ~compressor_holder() {
-      if (ptr)
-        libdeflate_free_compressor(ptr);
-    }
-    auto get(int l) -> libdeflate_compressor * {
-      if (!ptr || lvl != l) {
-        if (ptr)
-          libdeflate_free_compressor(ptr);
-        ptr = libdeflate_alloc_compressor(l);
-        lvl = l;
-      }
-      return ptr;
-    }
-  };
-  thread_local compressor_holder holder;
-  auto *comp = holder.get(level);
-  if (!comp)
-    return false;
-  const auto bound = libdeflate_gzip_compress_bound(comp, input.size());
-  output.resize(bound);
-  const auto written = libdeflate_gzip_compress(
-      comp, input.data(), input.size(), output.data(), bound);
-  if (written == 0) {
-    output.clear();
-    return false;
-  }
-  output.resize(written);
-  return true;
-}
-
-[[nodiscard]] auto compress_brotli_fast(std::string_view input,
-                                        std::string &output,
-                                        int quality = 1) -> bool {
-  auto bound = BrotliEncoderMaxCompressedSize(input.size());
-  if (bound == 0)
-    bound = input.size() + 64U;
-  output.resize(bound);
-  std::size_t out_size = bound;
-  const auto ok = BrotliEncoderCompress(
-      quality, BROTLI_DEFAULT_WINDOW, BROTLI_MODE_TEXT, input.size(),
-      reinterpret_cast<const std::uint8_t *>(input.data()), &out_size,
-      reinterpret_cast<std::uint8_t *>(output.data()));
-  if (ok != BROTLI_TRUE) {
-    output.clear();
-    return false;
-  }
-  output.resize(out_size);
-  return true;
-}
-
-struct cached_static_file {
-  std::string full_path;
-  std::string content_type;
-  std::string plain;
-  std::string gzip;
-  std::string br;
-  std::int64_t mtime_sec{};
-  std::int64_t mtime_nsec{};
-  std::uint64_t file_size{};
-  std::chrono::steady_clock::time_point last_checked{};
-};
-
-struct sv_hash {
-  using is_transparent = void;
-  auto operator()(std::string_view sv) const noexcept -> std::size_t {
-    return std::hash<std::string_view>{}(sv);
-  }
-};
-
-struct sv_equal {
-  using is_transparent = void;
-  auto operator()(std::string_view a, std::string_view b) const noexcept
-      -> bool {
-    return a == b;
-  }
-};
-
-class static_file_cache {
-public:
-  explicit static_file_cache(std::string root) : root_(std::move(root)) {}
-
-  void serve(http::request_context &request) const {
-    auto rel = request.param("filepath");
-    while (!rel.empty() && rel.front() == '/')
-      rel.remove_prefix(1);
-    if (rel.empty() || rel.find("..") != std::string_view::npos ||
-        rel.find('\0') != std::string_view::npos) {
-      request.text(http::status::not_found, "not found");
-      return;
-    }
-
-    // Per-worker lock-free cache: zero mutexes, zero atomic refcounts,
-    // zero per-request string allocations on cache hit.
-    thread_local std::unordered_map<std::string, cached_static_file, sv_hash,
-                                    sv_equal>
-        local_entries;
-
-    auto it = local_entries.find(rel);
-    const auto now = std::chrono::steady_clock::now();
-    constexpr auto k_recheck_interval = std::chrono::milliseconds{100};
-
-    if (it != local_entries.end() &&
-        (now - it->second.last_checked) < k_recheck_interval) {
-      emit_entry(request, it->second);
-      return;
-    }
-
-    const std::string *path_ptr = nullptr;
-    thread_local std::string temp_path;
-    if (it != local_entries.end()) {
-      path_ptr = &it->second.full_path;
-    } else {
-      temp_path.clear();
-      temp_path.reserve(root_.size() + 1U + rel.size());
-      temp_path.append(root_);
-      temp_path.push_back('/');
-      temp_path.append(rel);
-      path_ptr = &temp_path;
-    }
-
-#ifdef __linux__
-    struct stat st {};
-    if (::stat(path_ptr->c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
-      if (it != local_entries.end())
-        local_entries.erase(it);
-      request.text(http::status::not_found, "not found");
-      return;
-    }
-    const auto mtime_sec = static_cast<std::int64_t>(st.st_mtim.tv_sec);
-    const auto mtime_nsec = static_cast<std::int64_t>(st.st_mtim.tv_nsec);
-    const auto file_size = static_cast<std::uint64_t>(st.st_size);
-#else
-    std::error_code ec;
-    if (!std::filesystem::is_regular_file(*path_ptr, ec)) {
-      if (it != local_entries.end())
-        local_entries.erase(it);
-      request.text(http::status::not_found, "not found");
-      return;
-    }
-    const auto mtime_sec = std::int64_t{0};
-    const auto mtime_nsec = std::int64_t{0};
-    const auto file_size =
-        static_cast<std::uint64_t>(std::filesystem::file_size(*path_ptr, ec));
-#endif
-
-    if (it != local_entries.end() && it->second.mtime_sec == mtime_sec &&
-        it->second.mtime_nsec == mtime_nsec &&
-        it->second.file_size == file_size) {
-      it->second.last_checked = now;
-      emit_entry(request, it->second);
-      return;
-    }
-
-    std::ifstream file{*path_ptr, std::ios::binary};
-    if (!file) {
-      request.text(http::status::not_found, "not found");
-      return;
-    }
-    cached_static_file fresh;
-    fresh.full_path = *path_ptr;
-    fresh.content_type = std::string{mime_type_for(rel)};
-    fresh.plain.resize(static_cast<std::size_t>(file_size));
-    if (file_size > 0 &&
-        !file.read(fresh.plain.data(),
-                   static_cast<std::streamsize>(file_size))) {
-      request.text(http::status::internal_server_error, "read failed");
-      return;
-    }
-    fresh.mtime_sec = mtime_sec;
-    fresh.mtime_nsec = mtime_nsec;
-    fresh.file_size = file_size;
-    fresh.last_checked = now;
-
-    if (is_compressible_ext(rel) && fresh.plain.size() >= 128U) {
-      std::string gz;
-      if (compress_gzip_fast(fresh.plain, gz, 6) &&
-          gz.size() < fresh.plain.size())
-        fresh.gzip = std::move(gz);
-      std::string br;
-      if (compress_brotli_fast(fresh.plain, br, 5) &&
-          br.size() < fresh.plain.size())
-        fresh.br = std::move(br);
-    }
-
-    if (it != local_entries.end()) {
-      it->second = std::move(fresh);
-      emit_entry(request, it->second);
-    } else {
-      auto [inserted, _] =
-          local_entries.emplace(std::string{rel}, std::move(fresh));
-      emit_entry(request, inserted->second);
-    }
-  }
-
-private:
-  static void emit_entry(http::request_context &request,
-                         const cached_static_file &entry) {
-    const auto ae = request.get_header("accept-encoding");
-    request.resp()
-        .set_status(http::status::ok)
-        .set_header("Content-Type", entry.content_type);
-    if (!entry.br.empty() && accepts_encoding(ae, "br")) {
-      request.resp()
-          .set_header("Content-Encoding", "br")
-          .set_header("Vary", "Accept-Encoding")
-          .set_body(std::string_view{entry.br});
-    } else if (!entry.gzip.empty() && accepts_encoding(ae, "gzip")) {
-      request.resp()
-          .set_header("Content-Encoding", "gzip")
-          .set_header("Vary", "Accept-Encoding")
-          .set_body(std::string_view{entry.gzip});
-    } else {
-      request.resp().set_body(std::string_view{entry.plain});
-    }
-  }
-
-  [[nodiscard]] static auto mime_type_for(std::string_view path) noexcept
-      -> std::string_view {
-    const auto dot = path.rfind('.');
-    if (dot == std::string_view::npos)
-      return "application/octet-stream";
-    const auto ext = path.substr(dot);
-    if (ext == ".css")
-      return "text/css; charset=utf-8";
-    if (ext == ".js")
-      return "application/javascript; charset=utf-8";
-    if (ext == ".html" || ext == ".htm")
-      return "text/html; charset=utf-8";
-    if (ext == ".json")
-      return "application/json; charset=utf-8";
-    if (ext == ".svg")
-      return "image/svg+xml";
-    if (ext == ".webp")
-      return "image/webp";
-    if (ext == ".woff2")
-      return "font/woff2";
-    if (ext == ".png")
-      return "image/png";
-    if (ext == ".jpg" || ext == ".jpeg")
-      return "image/jpeg";
-    if (ext == ".txt")
-      return "text/plain; charset=utf-8";
-    return "application/octet-stream";
-  }
-
-  [[nodiscard]] static auto is_compressible_ext(std::string_view path) noexcept
-      -> bool {
-    const auto dot = path.rfind('.');
-    if (dot == std::string_view::npos)
-      return false;
-    const auto ext = path.substr(dot);
-    return ext == ".css" || ext == ".js" || ext == ".html" || ext == ".htm" ||
-           ext == ".json" || ext == ".svg" || ext == ".txt" || ext == ".xml";
-  }
-
-  std::string root_;
-};
 
 struct prepared_json_item {
   std::string pre_total; // {"id":...,"rating":{...},"total":
@@ -1239,36 +931,17 @@ void json_response(http::request_context &request,
 
   request.resp()
       .set_status(http::status::ok)
-      .set_header("Content-Type", "application/json");
+      .set_header("Content-Type", "application/json")
+      .set_body(payload);
   if (allow_compress) {
-    const auto ae = request.get_header("accept-encoding");
-    if (accepts_encoding(ae, "gzip")) {
-      bool compressed = false;
-      request.resp().generate_body([&](std::string &out) {
-        compressed = compress_gzip_fast(payload, out, 1);
-        return std::expected<void, std::error_code>{};
-      });
-      if (compressed) {
-        request.resp()
-            .set_header("Content-Encoding", "gzip")
-            .set_header("Vary", "Accept-Encoding");
-        return;
-      }
-    } else if (accepts_encoding(ae, "br")) {
-      bool compressed = false;
-      request.resp().generate_body([&](std::string &out) {
-        compressed = compress_brotli_fast(payload, out, 1);
-        return std::expected<void, std::error_code>{};
-      });
-      if (compressed) {
-        request.resp()
-            .set_header("Content-Encoding", "br")
-            .set_header("Vary", "Accept-Encoding");
-        return;
-      }
-    }
+    static const cn::compress_options json_compress_opts{
+        .min_size = 256U,
+        .level = 1,
+        .brotli_quality = 1,
+        .prefer_gzip = true,
+    };
+    cn::compress_response_sync(request, json_compress_opts);
   }
-  request.resp().set_body(payload);
 }
 
 void write_reordered_json(simdjson::dom::element element, std::uint64_t k,
@@ -1434,11 +1107,11 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
                  const std::vector<arena::item> &dataset,
                  postgres_shards &database, redis_cache &cache)
     -> http::router {
-  auto static_cache = std::make_shared<static_file_cache>("/data/static");
+  auto static_srv = std::make_shared<http::static_file_server>("/data/static");
   http::router routes;
   routes.get_sync("/static/*filepath",
-                  [static_cache](http::request_context &request) {
-                    static_cache->serve(request);
+                  [static_srv](http::request_context &request) {
+                    static_srv->serve(request);
                   });
   routes.get_sync("/baseline11", baseline);
   routes.post_sync("/baseline11", baseline);
