@@ -33,6 +33,7 @@ services:
     environment:
       - DATABASE_URL=${DATABASE_URL}
       - DATABASE_MAX_CONN=256
+      - CNETMOD_HTTP_STABLE_COMPRESSION_CACHE=1
       - H1_PORT=8085
       - H2C_PORT=8086
       - H1_PROBE_PORT=8080

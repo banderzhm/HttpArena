@@ -1,5 +1,7 @@
 #include <cnetmod/config.hpp>
 #include <cnetmod/json.hpp>
+#include <simdjson.h>
+#include <csignal>
 #ifdef __linux__
 #include <sched.h>
 #endif
@@ -72,6 +74,50 @@ struct item_view_list {
   std::size_t count{};
 };
 
+template <typename Builder>
+void tag_invoke(simdjson::serialize_tag, Builder &out,
+                const rating &value) {
+  out.start_object();
+  out.append_key_value("score", value.score);
+  out.append_comma();
+  out.append_key_value("count", value.count);
+  out.end_object();
+}
+
+template <typename Builder>
+void tag_invoke(simdjson::serialize_tag, Builder &out,
+                const item_view &value) {
+  out.start_object();
+  out.append_key_value("id", value.id);
+  out.append_comma();
+  out.append_key_value("name", value.name);
+  out.append_comma();
+  out.append_key_value("category", value.category);
+  out.append_comma();
+  out.append_key_value("price", value.price);
+  out.append_comma();
+  out.append_key_value("quantity", value.quantity);
+  out.append_comma();
+  out.append_key_value("active", value.active);
+  out.append_comma();
+  out.append_key_value("tags", value.tags);
+  out.append_comma();
+  out.append_key_value("rating", value.rating_value);
+  out.append_comma();
+  out.append_key_value("total", value.total);
+  out.end_object();
+}
+
+template <typename Builder>
+void tag_invoke(simdjson::serialize_tag, Builder &out,
+                const item_view_list &value) {
+  out.start_object();
+  out.append_key_value("items", value.items);
+  out.append_comma();
+  out.append_key_value("count", value.count);
+  out.end_object();
+}
+
 // One /async-db row, borrowed from the query result: the text columns are
 // views and the jsonb tags column is embedded as Postgres rendered it.
 struct database_item {
@@ -126,26 +172,6 @@ template <> struct cnetmod::json::document_traits<arena::item> {
 };
 
 CNETMOD_JSON(arena::item_list, CNETMOD_JSON_FIELD(items),
-             CNETMOD_JSON_FIELD(count))
-
-template <> struct cnetmod::json::document_traits<arena::item_view> {
-  using _cnetmod_json_type = arena::item_view;
-
-  static constexpr auto fields() {
-    return std::tuple{
-        cnetmod::json::field("id", &_cnetmod_json_type::id),
-        cnetmod::json::field("name", &_cnetmod_json_type::name),
-        cnetmod::json::field("category", &_cnetmod_json_type::category),
-        cnetmod::json::field("price", &_cnetmod_json_type::price),
-        cnetmod::json::field("quantity", &_cnetmod_json_type::quantity),
-        cnetmod::json::field("active", &_cnetmod_json_type::active),
-        cnetmod::json::field("tags", &_cnetmod_json_type::tags),
-        cnetmod::json::field("rating", &_cnetmod_json_type::rating_value),
-        cnetmod::json::field("total", &_cnetmod_json_type::total)};
-  }
-};
-
-CNETMOD_JSON(arena::item_view_list, CNETMOD_JSON_FIELD(items),
              CNETMOD_JSON_FIELD(count))
 
 template <> struct cnetmod::json::document_traits<arena::database_item> {
@@ -531,6 +557,95 @@ auto async_database(http::request_context &request, postgres_shards &database)
       request, {.items = std::span{items}.first(count), .count = count});
 }
 
+void append_html_escaped(std::string &out, std::string_view text) {
+  std::size_t start = 0;
+  for (std::size_t i = 0; i < text.size(); ++i) {
+    std::string_view replacement;
+    switch (text[i]) {
+    case '&':
+      replacement = "&amp;";
+      break;
+    case '<':
+      replacement = "&lt;";
+      break;
+    case '>':
+      replacement = "&gt;";
+      break;
+    case '"':
+      replacement = "&quot;";
+      break;
+    case '\'':
+      replacement = "&#x27;";
+      break;
+    default:
+      continue;
+    }
+    if (i > start)
+      out.append(text.data() + start, i - start);
+    out.append(replacement);
+    start = i + 1;
+  }
+  if (start < text.size())
+    out.append(text.data() + start, text.size() - start);
+}
+
+auto fortunes_handler(http::request_context &request, postgres_shards &database)
+    -> cn::task<void> {
+  auto *pool = database.for_context(request.io_ctx());
+  if (pool == nullptr) {
+    request.text(http::status::service_unavailable, "database unavailable");
+    co_return;
+  }
+
+  auto lease = co_await pool->acquire();
+  if (!lease) {
+    request.text(http::status::service_unavailable, "database unavailable");
+    co_return;
+  }
+
+  auto result = co_await lease->get().execute("SELECT id, message FROM fortune");
+  if (result.is_err()) {
+    lease->discard();
+    request.text(http::status::internal_server_error, "database query failed");
+    co_return;
+  }
+
+  std::vector<std::pair<std::int64_t, std::string_view>> rows;
+  rows.reserve(result.rows.size() + 1U);
+  for (const auto &row : result.rows) {
+    if (row.size() < 2)
+      continue;
+    rows.emplace_back(row[0].get_int64(), row[1].get_string());
+  }
+  rows.emplace_back(0, "Additional fortune added at request time.");
+
+  std::ranges::sort(rows, [](const auto &lhs, const auto &rhs) noexcept {
+    return lhs.second < rhs.second;
+  });
+
+  std::string html;
+  html.reserve(rows.size() * 140U + 256U);
+  html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
+              "<body><table><tr><th>id</th><th>message</th></tr>");
+  std::array<char, 32> id_buf{};
+  for (const auto &[id, message] : rows) {
+    html.append("<tr><td>");
+    const auto [end, ec] =
+        std::to_chars(id_buf.data(), id_buf.data() + id_buf.size(), id);
+    if (ec == std::errc{})
+      html.append(id_buf.data(), static_cast<std::size_t>(end - id_buf.data()));
+    html.append("</td><td>");
+    append_html_escaped(html, message);
+    html.append("</td></tr>");
+  }
+  html.append("</table></body></html>");
+
+  request.resp()
+      .set_status(http::status::ok)
+      .set_header("Content-Type", "text/html; charset=utf-8")
+      .set_body(std::move(html));
+}
+
 [[nodiscard]] auto database_item_from_row(const pg::row &row)
     -> std::optional<arena::item> {
   if (row.size() != 9)
@@ -751,13 +866,139 @@ void json_response(http::request_context &request,
                     .total = source.price * source.quantity * multiplier};
   }
 
-  auto encoded = cnetmod::json::write(arena::item_view_list{
+  simdjson::builder::string_builder builder;
+  builder.append(arena::item_view_list{
       .items = std::span{views.data(), count}, .count = count});
-  if (!encoded) {
+  std::string_view payload;
+  if (!builder.validate_unicode() || builder.view().get(payload)) {
     request.text(http::status::internal_server_error, "serialization failed");
     return;
   }
-  request.json(http::status::ok, std::move(*encoded));
+  request.json(http::status::ok, std::string{payload});
+}
+
+void write_reordered_json(simdjson::dom::element element, std::uint64_t k,
+                          simdjson::builder::string_builder &out) {
+  switch (element.type()) {
+  case simdjson::dom::element_type::ARRAY: {
+    simdjson::dom::array arr{};
+    if (element.get_array().get(arr))
+      return;
+    std::vector<simdjson::dom::element> items;
+    items.reserve(arr.size());
+    for (auto child : arr)
+      items.push_back(child);
+    if (items.size() >= 2U) {
+      std::reverse(items.begin(), items.end());
+      const auto shift = static_cast<std::size_t>(k % items.size());
+      if (shift > 0U)
+        std::rotate(items.begin(), items.end() - static_cast<std::ptrdiff_t>(shift),
+                    items.end());
+    }
+    out.start_array();
+    bool first = true;
+    for (const auto &child : items) {
+      if (!first)
+        out.append_comma();
+      first = false;
+      write_reordered_json(child, k, out);
+    }
+    out.end_array();
+    break;
+  }
+  case simdjson::dom::element_type::OBJECT: {
+    simdjson::dom::object obj{};
+    if (element.get_object().get(obj))
+      return;
+    out.start_object();
+    bool first = true;
+    for (const auto &field : obj) {
+      if (!first)
+        out.append_comma();
+      first = false;
+      out.escape_and_append_with_quotes(field.key);
+      out.append_colon();
+      write_reordered_json(field.value, k, out);
+    }
+    out.end_object();
+    break;
+  }
+  case simdjson::dom::element_type::INT64: {
+    std::int64_t val{};
+    if (!element.get_int64().get(val))
+      out.append(val);
+    break;
+  }
+  case simdjson::dom::element_type::UINT64: {
+    std::uint64_t val{};
+    if (!element.get_uint64().get(val))
+      out.append(val);
+    break;
+  }
+  case simdjson::dom::element_type::DOUBLE: {
+    double val{};
+    if (!element.get_double().get(val))
+      out.append(val);
+    break;
+  }
+  case simdjson::dom::element_type::STRING: {
+    std::string_view val{};
+    if (!element.get_string().get(val))
+      out.escape_and_append_with_quotes(val);
+    break;
+  }
+  case simdjson::dom::element_type::BOOL: {
+    bool val{};
+    if (!element.get_bool().get(val))
+      out.append(val);
+    break;
+  }
+  case simdjson::dom::element_type::NULL_VALUE:
+    out.append_null();
+    break;
+  default:
+    break;
+  }
+}
+
+void json_roundtrip(http::request_context &request) {
+  const auto body = request.body();
+  if (body.empty() || body.size() > 1024U * 1024U) {
+    request.text(http::status::bad_request, "invalid json body");
+    return;
+  }
+
+  const auto k_signed = query_integer(request.query_string(), "k", 0);
+  if (k_signed < 0) {
+    request.text(http::status::bad_request, "invalid k");
+    return;
+  }
+  const auto k = static_cast<std::uint64_t>(k_signed);
+
+  thread_local simdjson::dom::parser parser;
+  thread_local std::string padded_buf;
+  padded_buf.resize(body.size() + simdjson::SIMDJSON_PADDING);
+  std::memcpy(padded_buf.data(), body.data(), body.size());
+  std::memset(padded_buf.data() + body.size(), 0, simdjson::SIMDJSON_PADDING);
+
+  simdjson::dom::element root{};
+  const auto parse_err =
+      parser.parse(padded_buf.data(), body.size(), false).get(root);
+  if (parse_err != simdjson::SUCCESS ||
+      (root.type() != simdjson::dom::element_type::OBJECT &&
+       root.type() != simdjson::dom::element_type::ARRAY)) {
+    request.text(http::status::bad_request, "invalid json");
+    return;
+  }
+
+  simdjson::builder::string_builder out(body.size() + 256U);
+  write_reordered_json(root, k, out);
+  std::string_view payload;
+  if (out.view().get(payload)) {
+    request.text(http::status::internal_server_error, "serialization failed");
+    return;
+  }
+  request.json(http::status::ok, std::string{payload});
 }
 
 auto get_sum(std::span<const std::byte> payload)
@@ -815,11 +1056,16 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
                respond_integer(request, delay);
              });
 
-  auto compression =
-      cn::compress({.min_size = 1,
-                    .level = 6,
-                    .brotli_quality = 2,
-                    .max_concurrency = 256});
+  cn::compress_options compression_options{
+      .min_size = 1, .level = 6, .brotli_quality = 2, .max_concurrency = 256};
+  if (std::getenv("CNETMOD_HTTP_STABLE_COMPRESSION_CACHE") != nullptr) {
+    compression_options.cache_capacity = 7;
+    compression_options.cache_key =
+        [](const http::request_context &request) -> std::optional<std::string> {
+      return std::string{request.path()};
+    };
+  }
+  auto compression = cn::compress(std::move(compression_options));
   routes.get("/json/:count",
              [&dataset, compression = std::move(compression)](
                  http::request_context &request) mutable -> cn::task<void> {
@@ -841,9 +1087,14 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
         .set_header("Content-Type", "application/octet-stream")
         .set_body(request.body());
   });
+  routes.post_sync("/json", json_roundtrip);
   routes.get("/async-db",
              [&database](http::request_context &request) -> cn::task<void> {
                co_await async_database(request, database);
+             });
+  routes.get("/fortunes",
+             [&database](http::request_context &request) -> cn::task<void> {
+               co_await fortunes_handler(request, database);
              });
   routes.get(
       "/api/items/:id",
@@ -972,9 +1223,17 @@ auto listen(http::server &server, std::uint16_t port) -> bool {
   return static_cast<std::uint16_t>(value);
 }
 
+std::atomic<bool> g_shutdown_requested{false};
+
+void handle_shutdown_signal(int) noexcept {
+  g_shutdown_requested.store(true, std::memory_order_relaxed);
+}
+
 } // namespace
 
 auto main() -> int {
+  std::signal(SIGINT, handle_shutdown_signal);
+  std::signal(SIGTERM, handle_shutdown_signal);
   cn::net_init network;
   logger::init("cnetmod-httparena", logger::level::warn);
 
@@ -1067,7 +1326,17 @@ auto main() -> int {
     cn::spawn(runtime.accept_io(), probe_server->run());
   if (cache.enabled())
     cache.start();
+  std::jthread shutdown_watcher([&runtime](std::stop_token token) {
+    while (!token.stop_requested()) {
+      if (g_shutdown_requested.load(std::memory_order_relaxed)) {
+        runtime.stop();
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds{20});
+    }
+  });
   runtime.run();
+  shutdown_watcher.request_stop();
   logger::shutdown();
   return 0;
 }
