@@ -945,6 +945,7 @@ void baseline(http::request_context &request) {
 }
 
 struct cached_static_file {
+  std::string full_path;
   std::string content_type;
   std::string plain;
   std::string gzip;
@@ -952,13 +953,29 @@ struct cached_static_file {
   std::int64_t mtime_sec{};
   std::int64_t mtime_nsec{};
   std::uint64_t file_size{};
+  std::chrono::steady_clock::time_point last_checked{};
+};
+
+struct sv_hash {
+  using is_transparent = void;
+  auto operator()(std::string_view sv) const noexcept -> std::size_t {
+    return std::hash<std::string_view>{}(sv);
+  }
+};
+
+struct sv_equal {
+  using is_transparent = void;
+  auto operator()(std::string_view a, std::string_view b) const noexcept
+      -> bool {
+    return a == b;
+  }
 };
 
 class static_file_cache {
 public:
   explicit static_file_cache(std::string root) : root_(std::move(root)) {}
 
-  void serve(http::request_context &request) {
+  void serve(http::request_context &request) const {
     auto rel = request.param("filepath");
     while (!rel.empty() && rel.front() == '/')
       rel.remove_prefix(1);
@@ -968,16 +985,40 @@ public:
       return;
     }
 
-    thread_local std::string full_path;
-    full_path.clear();
-    full_path.reserve(root_.size() + 1U + rel.size());
-    full_path.append(root_);
-    full_path.push_back('/');
-    full_path.append(rel);
+    // Per-worker lock-free cache: zero mutexes, zero atomic refcounts,
+    // zero per-request string allocations on cache hit.
+    thread_local std::unordered_map<std::string, cached_static_file, sv_hash,
+                                    sv_equal>
+        local_entries;
+
+    auto it = local_entries.find(rel);
+    const auto now = std::chrono::steady_clock::now();
+    constexpr auto k_recheck_interval = std::chrono::milliseconds{100};
+
+    if (it != local_entries.end() &&
+        (now - it->second.last_checked) < k_recheck_interval) {
+      emit_entry(request, it->second);
+      return;
+    }
+
+    const std::string *path_ptr = nullptr;
+    thread_local std::string temp_path;
+    if (it != local_entries.end()) {
+      path_ptr = &it->second.full_path;
+    } else {
+      temp_path.clear();
+      temp_path.reserve(root_.size() + 1U + rel.size());
+      temp_path.append(root_);
+      temp_path.push_back('/');
+      temp_path.append(rel);
+      path_ptr = &temp_path;
+    }
 
 #ifdef __linux__
     struct stat st {};
-    if (::stat(full_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+    if (::stat(path_ptr->c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+      if (it != local_entries.end())
+        local_entries.erase(it);
       request.text(http::status::not_found, "not found");
       return;
     }
@@ -986,84 +1027,89 @@ public:
     const auto file_size = static_cast<std::uint64_t>(st.st_size);
 #else
     std::error_code ec;
-    if (!std::filesystem::is_regular_file(full_path, ec)) {
+    if (!std::filesystem::is_regular_file(*path_ptr, ec)) {
+      if (it != local_entries.end())
+        local_entries.erase(it);
       request.text(http::status::not_found, "not found");
       return;
     }
     const auto mtime_sec = std::int64_t{0};
     const auto mtime_nsec = std::int64_t{0};
     const auto file_size =
-        static_cast<std::uint64_t>(std::filesystem::file_size(full_path, ec));
+        static_cast<std::uint64_t>(std::filesystem::file_size(*path_ptr, ec));
 #endif
 
-    std::shared_ptr<const cached_static_file> entry;
-    {
-      std::shared_lock lock{mutex_};
-      if (const auto it = entries_.find(full_path); it != entries_.end()) {
-        const auto &cached = it->second;
-        if (cached->mtime_sec == mtime_sec &&
-            cached->mtime_nsec == mtime_nsec &&
-            cached->file_size == file_size) {
-          entry = cached;
-        }
-      }
+    if (it != local_entries.end() && it->second.mtime_sec == mtime_sec &&
+        it->second.mtime_nsec == mtime_nsec &&
+        it->second.file_size == file_size) {
+      it->second.last_checked = now;
+      emit_entry(request, it->second);
+      return;
     }
 
-    if (!entry) {
-      std::ifstream file{full_path, std::ios::binary};
-      if (!file) {
-        request.text(http::status::not_found, "not found");
-        return;
-      }
-      auto fresh = std::make_shared<cached_static_file>();
-      fresh->content_type = std::string{mime_type_for(rel)};
-      fresh->plain.resize(static_cast<std::size_t>(file_size));
-      if (file_size > 0 &&
-          !file.read(fresh->plain.data(),
-                     static_cast<std::streamsize>(file_size))) {
-        request.text(http::status::internal_server_error, "read failed");
-        return;
-      }
-      fresh->mtime_sec = mtime_sec;
-      fresh->mtime_nsec = mtime_nsec;
-      fresh->file_size = file_size;
+    std::ifstream file{*path_ptr, std::ios::binary};
+    if (!file) {
+      request.text(http::status::not_found, "not found");
+      return;
+    }
+    cached_static_file fresh;
+    fresh.full_path = *path_ptr;
+    fresh.content_type = std::string{mime_type_for(rel)};
+    fresh.plain.resize(static_cast<std::size_t>(file_size));
+    if (file_size > 0 &&
+        !file.read(fresh.plain.data(),
+                   static_cast<std::streamsize>(file_size))) {
+      request.text(http::status::internal_server_error, "read failed");
+      return;
+    }
+    fresh.mtime_sec = mtime_sec;
+    fresh.mtime_nsec = mtime_nsec;
+    fresh.file_size = file_size;
+    fresh.last_checked = now;
 
-      if (is_compressible_ext(rel) && fresh->plain.size() >= 128U) {
-        std::string gz;
-        if (compress_gzip_fast(fresh->plain, gz, 6) &&
-            gz.size() < fresh->plain.size())
-          fresh->gzip = std::move(gz);
-        std::string br;
-        if (compress_brotli_fast(fresh->plain, br, 5) &&
-            br.size() < fresh->plain.size())
-          fresh->br = std::move(br);
-      }
-
-      std::unique_lock lock{mutex_};
-      entries_[full_path] = fresh;
-      entry = std::move(fresh);
+    if (is_compressible_ext(rel) && fresh.plain.size() >= 128U) {
+      std::string gz;
+      if (compress_gzip_fast(fresh.plain, gz, 6) &&
+          gz.size() < fresh.plain.size())
+        fresh.gzip = std::move(gz);
+      std::string br;
+      if (compress_brotli_fast(fresh.plain, br, 5) &&
+          br.size() < fresh.plain.size())
+        fresh.br = std::move(br);
     }
 
-    const auto ae = request.get_header("accept-encoding");
-    request.resp()
-        .set_status(http::status::ok)
-        .set_header("Content-Type", entry->content_type);
-    if (!entry->br.empty() && accepts_encoding(ae, "br")) {
-      request.resp()
-          .set_header("Content-Encoding", "br")
-          .set_header("Vary", "Accept-Encoding")
-          .set_body(std::string_view{entry->br});
-    } else if (!entry->gzip.empty() && accepts_encoding(ae, "gzip")) {
-      request.resp()
-          .set_header("Content-Encoding", "gzip")
-          .set_header("Vary", "Accept-Encoding")
-          .set_body(std::string_view{entry->gzip});
+    if (it != local_entries.end()) {
+      it->second = std::move(fresh);
+      emit_entry(request, it->second);
     } else {
-      request.resp().set_body(std::string_view{entry->plain});
+      auto [inserted, _] =
+          local_entries.emplace(std::string{rel}, std::move(fresh));
+      emit_entry(request, inserted->second);
     }
   }
 
 private:
+  static void emit_entry(http::request_context &request,
+                         const cached_static_file &entry) {
+    const auto ae = request.get_header("accept-encoding");
+    request.resp()
+        .set_status(http::status::ok)
+        .set_header("Content-Type", entry.content_type);
+    if (!entry.br.empty() && accepts_encoding(ae, "br")) {
+      request.resp()
+          .set_header("Content-Encoding", "br")
+          .set_header("Vary", "Accept-Encoding")
+          .set_body(std::string_view{entry.br});
+    } else if (!entry.gzip.empty() && accepts_encoding(ae, "gzip")) {
+      request.resp()
+          .set_header("Content-Encoding", "gzip")
+          .set_header("Vary", "Accept-Encoding")
+          .set_body(std::string_view{entry.gzip});
+    } else {
+      request.resp().set_body(std::string_view{entry.plain});
+    }
+  }
+
   [[nodiscard]] static auto mime_type_for(std::string_view path) noexcept
       -> std::string_view {
     const auto dot = path.rfind('.');
@@ -1104,45 +1150,90 @@ private:
   }
 
   std::string root_;
-  std::shared_mutex mutex_;
-  std::unordered_map<std::string, std::shared_ptr<const cached_static_file>>
-      entries_;
 };
+
+struct prepared_json_item {
+  std::string pre_total; // {"id":...,"rating":{...},"total":
+  std::int64_t price_x_qty{};
+};
+
+[[nodiscard]] auto
+prepare_json_items(const std::vector<arena::item> &dataset)
+    -> std::vector<prepared_json_item> {
+  std::vector<prepared_json_item> out;
+  out.reserve(dataset.size());
+  simdjson::builder::string_builder sb{1024U};
+  for (const auto &src : dataset) {
+    sb.clear();
+    sb.start_object();
+    sb.append_key_value("id", src.id);
+    sb.append_comma();
+    sb.append_key_value("name", std::string_view{src.name});
+    sb.append_comma();
+    sb.append_key_value("category", std::string_view{src.category});
+    sb.append_comma();
+    sb.append_key_value("price", src.price);
+    sb.append_comma();
+    sb.append_key_value("quantity", src.quantity);
+    sb.append_comma();
+    sb.append_key_value("active", src.active);
+    sb.append_comma();
+    sb.append_key_value("tags", std::span<const std::string>{src.tags});
+    sb.append_comma();
+    sb.append_key_value("rating", src.rating_value);
+    sb.append_comma();
+    sb.append_key_value("total", std::int64_t{0});
+    sb.end_object();
+    std::string_view full;
+    if (sb.view().get(full) == simdjson::SUCCESS && full.size() >= 2U) {
+      // Strip trailing "0}" so request path only appends "<total>}"
+      full.remove_suffix(2U);
+      out.push_back(
+          {.pre_total = std::string{full},
+           .price_x_qty = src.price * src.quantity});
+    }
+  }
+  return out;
+}
 
 void json_response(http::request_context &request,
                    const std::vector<arena::item> &dataset,
                    bool allow_compress = false) {
+  static const auto prepared = prepare_json_items(dataset);
   const auto requested = parse_integer(request.param("count"));
-  if (requested < 1 || requested > static_cast<std::int64_t>(dataset.size())) {
+  if (requested < 1 ||
+      requested > static_cast<std::int64_t>(prepared.size())) {
     request.text(http::status::bad_request, "invalid item count");
     return;
   }
 
   const auto multiplier = query_integer(request.query_string(), "m", 1);
   const auto count = static_cast<std::size_t>(requested);
-  std::array<arena::item_view, 50> views{};
-  for (std::size_t index = 0; index < count; ++index) {
-    const auto &source = dataset[index];
-    views[index] = {.id = source.id,
-                    .name = source.name,
-                    .category = source.category,
-                    .price = source.price,
-                    .quantity = source.quantity,
-                    .active = source.active,
-                    .tags = source.tags,
-                    .rating_value = source.rating_value,
-                    .total = source.price * source.quantity * multiplier};
-  }
 
-  thread_local simdjson::builder::string_builder builder{32768U};
-  builder.clear();
-  builder.append(arena::item_view_list{
-      .items = std::span{views.data(), count}, .count = count});
-  std::string_view payload;
-  if (builder.view().get(payload)) {
-    request.text(http::status::internal_server_error, "serialization failed");
-    return;
+  thread_local std::string json_buf;
+  json_buf.clear();
+  if (json_buf.capacity() < 16384U)
+    json_buf.reserve(16384U);
+
+  json_buf.append("{\"items\":[", 10U);
+  char num_buf[32];
+  for (std::size_t index = 0; index < count; ++index) {
+    if (index != 0)
+      json_buf.push_back(',');
+    const auto &item = prepared[index];
+    json_buf.append(item.pre_total.data(), item.pre_total.size());
+    const auto total = item.price_x_qty * multiplier;
+    const auto [end, _] = std::to_chars(num_buf, num_buf + sizeof(num_buf), total);
+    json_buf.append(num_buf, static_cast<std::size_t>(end - num_buf));
+    json_buf.push_back('}');
   }
+  json_buf.append("],\"count\":", 10U);
+  {
+    const auto [end, _] = std::to_chars(num_buf, num_buf + sizeof(num_buf), count);
+    json_buf.append(num_buf, static_cast<std::size_t>(end - num_buf));
+  }
+  json_buf.push_back('}');
+  const std::string_view payload{json_buf};
 
   request.resp()
       .set_status(http::status::ok)
@@ -1292,14 +1383,18 @@ void json_roundtrip(http::request_context &request) {
     return;
   }
 
-  simdjson::builder::string_builder out(body.size() + 256U);
+  thread_local simdjson::builder::string_builder out{65536U};
+  out.clear();
   write_reordered_json(root, k, out);
   std::string_view payload;
   if (out.view().get(payload)) {
     request.text(http::status::internal_server_error, "serialization failed");
     return;
   }
-  request.json(http::status::ok, std::string{payload});
+  request.resp()
+      .set_status(http::status::ok)
+      .set_header("Content-Type", "application/json")
+      .set_body(payload);
 }
 
 auto get_sum(std::span<const std::byte> payload)
