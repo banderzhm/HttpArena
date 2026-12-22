@@ -37,6 +37,7 @@ RUN if [ "$HTTPARENA_ENABLE_PGO" = "1" ]; then \
             -DSTDLIB_MODULE_DIRS=/usr/lib/llvm-23/share/libc++/v1 \
             -DSTDLIB_INCLUDE_DIRS=/usr/lib/llvm-23/include/c++/v1 \
             -DCMAKE_EXE_LINKER_FLAGS="-fuse-ld=lld" \
+            -DCNETMOD_HAS_IO_URING=OFF \
             -DHTTPARENA_SIMDJSON_SOURCE_DIR=/src/cnetmod/3rdparty/simdjson \
             -DHTTPARENA_PGO_MODE=GENERATE \
             -DHTTPARENA_PGO_PROFILE_PATH=/tmp/pgo-profraw \
