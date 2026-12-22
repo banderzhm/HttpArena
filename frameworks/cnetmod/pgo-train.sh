@@ -73,6 +73,17 @@ H3_PID=$!
 
 sleep 1
 
+if ! kill -0 "$SRV_PID" 2>/dev/null; then
+    echo "pgo-train: cnetmod-httparena exited early:" >&2
+    cat /tmp/pgo_train_srv.log >&2 || true
+    exit 1
+fi
+if ! kill -0 "$H3_PID" 2>/dev/null; then
+    echo "pgo-train: cnetmod-httparena-h3 exited early:" >&2
+    cat /tmp/pgo_train_h3.log >&2 || true
+    exit 1
+fi
+
 # 1. HTTP/1.1 + HTTP/1.1 TLS + HTTP/2 h2c + HTTP/2 TLS + JSON + Gzip/Brotli + Async delay + Static
 python3 - <<'PY'
 import concurrent.futures
