@@ -10,51 +10,51 @@
 /docker-entrypoint.sh: Launching /docker-entrypoint.d/30-tune-worker-processes.sh
 /docker-entrypoint.sh: Launching /docker-entrypoint.d/30-workers.sh
 /docker-entrypoint.sh: Configuration complete; ready for start up
-2026/12/23 07:41:35 [notice] 1#1: using the "epoll" event method
-2026/12/23 07:41:35 [notice] 1#1: nginx/1.27.5
-2026/12/23 07:41:35 [notice] 1#1: built by gcc 14.2.0 (Alpine 14.2.0) 
-2026/12/23 07:41:35 [notice] 1#1: OS: Linux 6.17.0-22-generic
-2026/12/23 07:41:35 [notice] 1#1: getrlimit(RLIMIT_NOFILE): 1048576:1048576
-2026/12/23 07:41:35 [notice] 1#1: start worker processes
-2026/12/23 07:41:35 [notice] 1#1: start worker process 33
-2026/12/23 07:41:35 [notice] 1#1: start worker process 34
-2026/12/23 07:41:35 [notice] 1#1: start worker process 35
-2026/12/23 07:41:35 [notice] 1#1: start worker process 36
-2026/12/23 07:41:35 [notice] 1#1: start worker process 37
-2026/12/23 07:41:35 [notice] 1#1: start worker process 38
-2026/12/23 07:41:35 [notice] 1#1: start worker process 39
-2026/12/23 07:41:35 [notice] 1#1: start worker process 40
-2026/12/23 07:41:35 [notice] 1#1: start worker process 41
-2026/12/23 07:41:35 [notice] 1#1: start worker process 42
-2026/12/23 07:41:35 [notice] 1#1: start worker process 43
-2026/12/23 07:41:35 [notice] 1#1: start worker process 44
-2026/12/23 07:41:35 [notice] 1#1: start worker process 45
-2026/12/23 07:41:35 [notice] 1#1: start worker process 46
-2026/12/23 07:41:35 [notice] 1#1: start worker process 47
-2026/12/23 07:41:35 [notice] 1#1: start worker process 48
-2026/12/23 07:41:35 [notice] 1#1: start worker process 49
-2026/12/23 07:41:35 [notice] 1#1: start worker process 50
-2026/12/23 07:41:35 [notice] 1#1: start worker process 51
-2026/12/23 07:41:35 [notice] 1#1: start worker process 52
-2026/12/23 07:41:35 [notice] 1#1: start worker process 53
-2026/12/23 07:41:35 [notice] 1#1: start worker process 54
-2026/12/23 07:41:35 [notice] 1#1: start worker process 55
-2026/12/23 07:41:35 [notice] 1#1: start worker process 56
-2026/12/23 07:41:35 [notice] 1#1: start worker process 57
-2026/12/23 07:41:35 [notice] 1#1: start worker process 58
-2026/12/23 07:41:35 [notice] 1#1: start worker process 59
-2026/12/23 07:41:35 [notice] 1#1: start worker process 60
-2026/12/23 07:41:35 [notice] 1#1: start worker process 61
-2026/12/23 07:41:35 [notice] 1#1: start worker process 62
-2026/12/23 07:41:35 [notice] 1#1: start worker process 63
-2026/12/23 07:41:35 [notice] 1#1: start worker process 64
-2026/12/23 07:41:35 [notice] 1#1: start worker process 65
-2026/12/23 07:41:35 [notice] 1#1: start worker process 66
-2026/12/23 07:41:35 [notice] 1#1: start worker process 67
-2026/12/23 07:41:35 [notice] 1#1: start worker process 68
-2026/12/23 07:41:35 [notice] 1#1: start worker process 69
-2026/12/23 07:41:35 [notice] 1#1: start worker process 70
-2026/12/23 07:41:35 [notice] 1#1: start worker process 71
-2026/12/23 07:41:35 [notice] 1#1: start worker process 72
+2026/12/23 17:55:24 [notice] 1#1: using the "epoll" event method
+2026/12/23 17:55:24 [notice] 1#1: nginx/1.27.5
+2026/12/23 17:55:24 [notice] 1#1: built by gcc 14.2.0 (Alpine 14.2.0) 
+2026/12/23 17:55:24 [notice] 1#1: OS: Linux 6.17.0-22-generic
+2026/12/23 17:55:24 [notice] 1#1: getrlimit(RLIMIT_NOFILE): 1048576:1048576
+2026/12/23 17:55:24 [notice] 1#1: start worker processes
+2026/12/23 17:55:24 [notice] 1#1: start worker process 33
+2026/12/23 17:55:24 [notice] 1#1: start worker process 34
+2026/12/23 17:55:24 [notice] 1#1: start worker process 35
+2026/12/23 17:55:24 [notice] 1#1: start worker process 36
+2026/12/23 17:55:24 [notice] 1#1: start worker process 37
+2026/12/23 17:55:24 [notice] 1#1: start worker process 38
+2026/12/23 17:55:24 [notice] 1#1: start worker process 39
+2026/12/23 17:55:24 [notice] 1#1: start worker process 40
+2026/12/23 17:55:24 [notice] 1#1: start worker process 41
+2026/12/23 17:55:24 [notice] 1#1: start worker process 42
+2026/12/23 17:55:24 [notice] 1#1: start worker process 43
+2026/12/23 17:55:24 [notice] 1#1: start worker process 44
+2026/12/23 17:55:24 [notice] 1#1: start worker process 45
+2026/12/23 17:55:24 [notice] 1#1: start worker process 46
+2026/12/23 17:55:24 [notice] 1#1: start worker process 47
+2026/12/23 17:55:24 [notice] 1#1: start worker process 48
+2026/12/23 17:55:24 [notice] 1#1: start worker process 49
+2026/12/23 17:55:24 [notice] 1#1: start worker process 50
+2026/12/23 17:55:24 [notice] 1#1: start worker process 51
+2026/12/23 17:55:24 [notice] 1#1: start worker process 52
+2026/12/23 17:55:24 [notice] 1#1: start worker process 53
+2026/12/23 17:55:24 [notice] 1#1: start worker process 54
+2026/12/23 17:55:24 [notice] 1#1: start worker process 55
+2026/12/23 17:55:24 [notice] 1#1: start worker process 56
+2026/12/23 17:55:24 [notice] 1#1: start worker process 57
+2026/12/23 17:55:24 [notice] 1#1: start worker process 58
+2026/12/23 17:55:24 [notice] 1#1: start worker process 59
+2026/12/23 17:55:24 [notice] 1#1: start worker process 60
+2026/12/23 17:55:24 [notice] 1#1: start worker process 61
+2026/12/23 17:55:24 [notice] 1#1: start worker process 62
+2026/12/23 17:55:24 [notice] 1#1: start worker process 63
+2026/12/23 17:55:24 [notice] 1#1: start worker process 64
+2026/12/23 17:55:24 [notice] 1#1: start worker process 65
+2026/12/23 17:55:24 [notice] 1#1: start worker process 66
+2026/12/23 17:55:24 [notice] 1#1: start worker process 67
+2026/12/23 17:55:24 [notice] 1#1: start worker process 68
+2026/12/23 17:55:24 [notice] 1#1: start worker process 69
+2026/12/23 17:55:24 [notice] 1#1: start worker process 70
+2026/12/23 17:55:24 [notice] 1#1: start worker process 71
+2026/12/23 17:55:24 [notice] 1#1: start worker process 72
 
 ─── httparena-cnetmod-gateway-64-server-1 — status=running exit=0 oom=false error=
