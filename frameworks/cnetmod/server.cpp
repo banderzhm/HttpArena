@@ -521,20 +521,13 @@ auto async_database(http::request_context &request, postgres_shards &database)
       std::clamp(query_integer(request.query_string(), "limit", 50),
                  std::int64_t{1}, std::int64_t{50});
 
-  auto lease = co_await pool->acquire();
-  if (!lease) {
-    respond_database_result(request);
-    co_return;
-  }
-
-  auto result = co_await lease->get().execute(pg::with_params(
+  auto result = co_await pool->execute(pg::with_params(
       "SELECT id, name, category, price, quantity, active, tags, "
       "rating_score, rating_count FROM items "
       "WHERE price BETWEEN $1 AND $2 LIMIT $3",
       {pg::param_value::from_int(minimum), pg::param_value::from_int(maximum),
        pg::param_value::from_int(limit)}));
   if (result.is_err()) {
-    lease->discard();
     respond_database_result(request);
     co_return;
   }
@@ -600,15 +593,8 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
     co_return;
   }
 
-  auto lease = co_await pool->acquire();
-  if (!lease) {
-    request.text(http::status::service_unavailable, "database unavailable");
-    co_return;
-  }
-
-  auto result = co_await lease->get().execute("SELECT id, message FROM fortune");
+  auto result = co_await pool->execute("SELECT id, message FROM fortune");
   if (result.is_err()) {
-    lease->discard();
     request.text(http::status::internal_server_error, "database query failed");
     co_return;
   }
@@ -931,8 +917,7 @@ void json_response(http::request_context &request,
 
   request.resp()
       .set_status(http::status::ok)
-      .set_header("Content-Type", "application/json")
-      .set_body(payload);
+      .set_content_type("application/json");
   if (allow_compress) {
     static const cn::compress_options json_compress_opts{
         .min_size = 256U,
@@ -940,7 +925,9 @@ void json_response(http::request_context &request,
         .brotli_quality = 1,
         .prefer_gzip = true,
     };
-    cn::compress_response_sync(request, json_compress_opts);
+    cn::set_compressed_body_sync(request, payload, json_compress_opts);
+  } else {
+    request.resp().set_body(payload);
   }
 }
 
