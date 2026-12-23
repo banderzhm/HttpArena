@@ -507,6 +507,53 @@ void respond_database_result(http::request_context &request,
   respond_json(request, output);
 }
 
+struct pooled_string_arena {
+  std::string buf;
+
+  explicit pooled_string_arena(std::size_t initial_cap = 32768U) {
+    auto &pool = free_list();
+    if (!pool.empty()) {
+      buf = std::move(pool.back());
+      pool.pop_back();
+      buf.clear();
+    } else {
+      buf.reserve(initial_cap);
+    }
+  }
+
+  ~pooled_string_arena() {
+    auto &pool = free_list();
+    if (pool.size() < 64U && buf.capacity() <= 262144U) {
+      buf.clear();
+      pool.push_back(std::move(buf));
+    }
+  }
+
+  pooled_string_arena(const pooled_string_arena &) = delete;
+  auto operator=(const pooled_string_arena &) -> pooled_string_arena & = delete;
+
+  struct span_ref {
+    std::uint32_t offset{};
+    std::uint32_t length{};
+  };
+
+  auto append(std::string_view sv) -> span_ref {
+    const auto off = static_cast<std::uint32_t>(buf.size());
+    buf.append(sv.data(), sv.size());
+    return {off, static_cast<std::uint32_t>(sv.size())};
+  }
+
+  [[nodiscard]] auto view(span_ref ref) const noexcept -> std::string_view {
+    return std::string_view{buf.data() + ref.offset, ref.length};
+  }
+
+private:
+  static auto free_list() -> std::vector<std::string> & {
+    thread_local std::vector<std::string> list;
+    return list;
+  }
+};
+
 auto async_database(http::request_context &request, postgres_shards &database)
     -> cn::task<void> {
   auto *pool = database.for_context(request.io_ctx());
@@ -521,33 +568,63 @@ auto async_database(http::request_context &request, postgres_shards &database)
       std::clamp(query_integer(request.query_string(), "limit", 50),
                  std::int64_t{1}, std::int64_t{50});
 
-  auto result = co_await pool->execute(pg::with_params(
-      "SELECT id, name, category, price, quantity, active, tags, "
-      "rating_score, rating_count FROM items "
-      "WHERE price BETWEEN $1 AND $2 LIMIT $3",
-      {pg::param_value::from_int(minimum), pg::param_value::from_int(maximum),
-       pg::param_value::from_int(limit)}));
+  struct raw_item {
+    std::int64_t id{};
+    pooled_string_arena::span_ref name{};
+    pooled_string_arena::span_ref category{};
+    std::int64_t price{};
+    std::int64_t quantity{};
+    bool active{};
+    pooled_string_arena::span_ref tags{};
+    std::int64_t score{};
+    std::int64_t rating_count{};
+  };
+
+  pooled_string_arena arena{16384U};
+  std::array<raw_item, 50> raw_items{};
+  std::size_t count = 0;
+
+  auto on_row = [&](pg::raw_row_view row) {
+    if (row.size() != 9U || count == raw_items.size())
+      return;
+    raw_items[count++] = {
+        .id = row[0] ? parse_integer(*row[0]) : 0,
+        .name = row[1] ? arena.append(*row[1]) : pooled_string_arena::span_ref{},
+        .category =
+            row[2] ? arena.append(*row[2]) : pooled_string_arena::span_ref{},
+        .price = row[3] ? parse_integer(*row[3]) : 0,
+        .quantity = row[4] ? parse_integer(*row[4]) : 0,
+        .active = row[5] && (*row[5] == "t" || *row[5] == "1"),
+        .tags = row[6] ? arena.append(*row[6]) : pooled_string_arena::span_ref{},
+        .score = row[7] ? parse_integer(*row[7]) : 0,
+        .rating_count = row[8] ? parse_integer(*row[8]) : 0};
+  };
+
+  auto result = co_await pool->execute_each(
+      pg::with_params(
+          "SELECT id, name, category, price, quantity, active, tags, "
+          "rating_score, rating_count FROM items "
+          "WHERE price BETWEEN $1 AND $2 LIMIT $3",
+          {pg::param_value::from_int(minimum),
+           pg::param_value::from_int(maximum),
+           pg::param_value::from_int(limit)}),
+      on_row);
   if (result.is_err()) {
     respond_database_result(request);
     co_return;
   }
 
-  // LIMIT is clamped to 50, so the rows fit a fixed buffer.
   std::array<arena::database_item, 50> items{};
-  std::size_t count = 0;
-  for (const auto &row : result.rows) {
-    if (row.size() != 9 || count == items.size())
-      continue;
-    items[count++] = {.id = row[0].get_int64(),
-                      .name = row[1].get_string(),
-                      .category = row[2].get_string(),
-                      .price = row[3].get_int64(),
-                      .quantity = row[4].get_int64(),
-                      .active = row[5].get_int64() != 0,
-                      // jsonb text from the server is always valid JSON.
-                      .tags = {row[6].get_string()},
-                      .rating_value = {.score = row[7].get_int64(),
-                                       .count = row[8].get_int64()}};
+  for (std::size_t i = 0; i < count; ++i) {
+    const auto &r = raw_items[i];
+    items[i] = {.id = r.id,
+                .name = arena.view(r.name),
+                .category = arena.view(r.category),
+                .price = r.price,
+                .quantity = r.quantity,
+                .active = r.active,
+                .tags = {arena.view(r.tags)},
+                .rating_value = {.score = r.score, .count = r.rating_count}};
   }
   respond_database_result(
       request, {.items = std::span{items}.first(count), .count = count});
@@ -593,46 +670,56 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
     co_return;
   }
 
-  auto result = co_await pool->execute("SELECT id, message FROM fortune");
+  pooled_string_arena arena{32768U};
+  std::vector<std::pair<std::int64_t, pooled_string_arena::span_ref>> refs;
+  refs.reserve(256U);
+
+  auto on_row = [&](pg::raw_row_view row) {
+    if (row.size() < 2U || !row[0] || !row[1])
+      return;
+    refs.emplace_back(parse_integer(*row[0]), arena.append(*row[1]));
+  };
+
+  auto result =
+      co_await pool->execute_each("SELECT id, message FROM fortune", on_row);
   if (result.is_err()) {
     request.text(http::status::internal_server_error, "database query failed");
     co_return;
   }
 
-  std::vector<std::pair<std::int64_t, std::string_view>> rows;
-  rows.reserve(result.rows.size() + 1U);
-  for (const auto &row : result.rows) {
-    if (row.size() < 2)
-      continue;
-    rows.emplace_back(row[0].get_int64(), row[1].get_string());
-  }
+  thread_local std::vector<std::pair<std::int64_t, std::string_view>> rows;
+  rows.clear();
+  rows.reserve(refs.size() + 1U);
+  for (const auto &[id, ref] : refs)
+    rows.emplace_back(id, arena.view(ref));
   rows.emplace_back(0, "Additional fortune added at request time.");
 
   std::ranges::sort(rows, [](const auto &lhs, const auto &rhs) noexcept {
     return lhs.second < rhs.second;
   });
 
-  std::string html;
-  html.reserve(rows.size() * 140U + 256U);
-  html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
-              "<body><table><tr><th>id</th><th>message</th></tr>");
-  std::array<char, 32> id_buf{};
-  for (const auto &[id, message] : rows) {
-    html.append("<tr><td>");
-    const auto [end, ec] =
-        std::to_chars(id_buf.data(), id_buf.data() + id_buf.size(), id);
-    if (ec == std::errc{})
-      html.append(id_buf.data(), static_cast<std::size_t>(end - id_buf.data()));
-    html.append("</td><td>");
-    append_html_escaped(html, message);
-    html.append("</td></tr>");
-  }
-  html.append("</table></body></html>");
-
   request.resp()
       .set_status(http::status::ok)
-      .set_header("Content-Type", "text/html; charset=utf-8")
-      .set_body(std::move(html));
+      .set_header("Content-Type", "text/html; charset=utf-8");
+  (void)request.resp().generate_body([&](std::string &html) {
+    html.reserve(rows.size() * 140U + 256U);
+    html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
+                "<body><table><tr><th>id</th><th>message</th></tr>");
+    std::array<char, 32> id_buf{};
+    for (const auto &[id, message] : rows) {
+      html.append("<tr><td>");
+      const auto [end, ec] =
+          std::to_chars(id_buf.data(), id_buf.data() + id_buf.size(), id);
+      if (ec == std::errc{})
+        html.append(id_buf.data(),
+                    static_cast<std::size_t>(end - id_buf.data()));
+      html.append("</td><td>");
+      append_html_escaped(html, message);
+      html.append("</td></tr>");
+    }
+    html.append("</table></body></html>");
+    return true;
+  });
 }
 
 [[nodiscard]] auto database_item_from_row(const pg::row &row)
@@ -890,44 +977,53 @@ void json_response(http::request_context &request,
   const auto multiplier = query_integer(request.query_string(), "m", 1);
   const auto count = static_cast<std::size_t>(requested);
 
-  thread_local std::string json_buf;
-  json_buf.clear();
-  if (json_buf.capacity() < 16384U)
-    json_buf.reserve(16384U);
-
-  json_buf.append("{\"items\":[", 10U);
-  char num_buf[32];
-  for (std::size_t index = 0; index < count; ++index) {
-    if (index != 0)
-      json_buf.push_back(',');
-    const auto &item = prepared[index];
-    json_buf.append(item.pre_total.data(), item.pre_total.size());
-    const auto total = item.price_x_qty * multiplier;
-    const auto [end, _] = std::to_chars(num_buf, num_buf + sizeof(num_buf), total);
-    json_buf.append(num_buf, static_cast<std::size_t>(end - num_buf));
-    json_buf.push_back('}');
-  }
-  json_buf.append("],\"count\":", 10U);
-  {
-    const auto [end, _] = std::to_chars(num_buf, num_buf + sizeof(num_buf), count);
-    json_buf.append(num_buf, static_cast<std::size_t>(end - num_buf));
-  }
-  json_buf.push_back('}');
-  const std::string_view payload{json_buf};
+  auto write_json = [&](std::string &out) {
+    if (out.capacity() < 16384U)
+      out.reserve(16384U);
+    out.append("{\"items\":[", 10U);
+    char num_buf[32];
+    for (std::size_t index = 0; index < count; ++index) {
+      if (index != 0)
+        out.push_back(',');
+      const auto &item = prepared[index];
+      out.append(item.pre_total.data(), item.pre_total.size());
+      const auto total = item.price_x_qty * multiplier;
+      const auto [end, _] =
+          std::to_chars(num_buf, num_buf + sizeof(num_buf), total);
+      out.append(num_buf, static_cast<std::size_t>(end - num_buf));
+      out.push_back('}');
+    }
+    out.append("],\"count\":", 10U);
+    {
+      const auto [end, _] =
+          std::to_chars(num_buf, num_buf + sizeof(num_buf), count);
+      out.append(num_buf, static_cast<std::size_t>(end - num_buf));
+    }
+    out.push_back('}');
+  };
 
   request.resp()
       .set_status(http::status::ok)
       .set_content_type("application/json");
-  if (allow_compress) {
+  const bool want_compress =
+      allow_compress && !request.get_header("Accept-Encoding").empty();
+  if (want_compress) {
+    thread_local std::string json_buf;
+    json_buf.clear();
+    write_json(json_buf);
     static const cn::compress_options json_compress_opts{
         .min_size = 256U,
         .level = 1,
         .brotli_quality = 1,
         .prefer_gzip = true,
     };
-    cn::set_compressed_body_sync(request, payload, json_compress_opts);
+    cn::set_compressed_body_sync(request, std::string_view{json_buf},
+                                 json_compress_opts);
   } else {
-    request.resp().set_body(payload);
+    (void)request.resp().generate_body([&](std::string &out) {
+      write_json(out);
+      return true;
+    });
   }
 }
 
