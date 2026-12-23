@@ -15,7 +15,8 @@ services:
       - ${CERTS_DIR}:/certs:ro
       - ${DATA_DIR}/static:/data/static:ro
     depends_on:
-      - server
+      server:
+        condition: service_healthy
 
   server:
     build:
@@ -39,3 +40,10 @@ services:
       - H1_PROBE_PORT=8080
     volumes:
       - ${DATA_DIR}/dataset.json:/data/dataset.json:ro
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8085"]
+      interval: 30s
+      timeout: 2s
+      retries: 15
+      start_period: 30s
+      start_interval: 250ms
