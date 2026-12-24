@@ -983,6 +983,38 @@ void json_response(http::request_context &request,
   const auto count = static_cast<std::size_t>(requested);
   const auto max_bytes = prepared[count - 1U].prefix_max_bytes;
 
+  auto append_int = [](char *p, std::int64_t value) noexcept -> char * {
+    static constexpr char digits200[201] =
+        "0001020304050607080910111213141516171819"
+        "2021222324252627282930313233343536373839"
+        "4041424344454647484950515253545556575859"
+        "6061626364656667686970717273747576777879"
+        "8081828384858687888990919293949596979899";
+    std::uint64_t v = static_cast<std::uint64_t>(value);
+    if (value < 0) {
+      *p++ = '-';
+      v = ~v + 1U;
+    }
+    char tmp[24];
+    char *q = tmp + sizeof(tmp);
+    while (v >= 100U) {
+      const auto idx = static_cast<std::size_t>((v % 100U) * 2U);
+      v /= 100U;
+      *--q = digits200[idx + 1U];
+      *--q = digits200[idx];
+    }
+    if (v >= 10U) {
+      const auto idx = static_cast<std::size_t>(v * 2U);
+      *--q = digits200[idx + 1U];
+      *--q = digits200[idx];
+    } else {
+      *--q = static_cast<char>('0' + v);
+    }
+    const auto len = static_cast<std::size_t>((tmp + sizeof(tmp)) - q);
+    std::memcpy(p, q, len);
+    return p + len;
+  };
+
   auto write_json = [&](std::string &out) {
     out.resize_and_overwrite(max_bytes, [&](char *buf, std::size_t) noexcept {
       char *p = buf;
@@ -994,15 +1026,12 @@ void json_response(http::request_context &request,
         const auto &item = prepared[index];
         std::memcpy(p, item.pre_total.data(), item.pre_total.size());
         p += item.pre_total.size();
-        const auto total = item.price_x_qty * multiplier;
-        const auto [end, _] = std::to_chars(p, p + 24, total);
-        p = end;
+        p = append_int(p, item.price_x_qty * multiplier);
         *p++ = '}';
       }
       std::memcpy(p, "],\"count\":", 10U);
       p += 10U;
-      const auto [end, _] = std::to_chars(p, p + 24, count);
-      p = end;
+      p = append_int(p, static_cast<std::int64_t>(count));
       *p++ = '}';
       return static_cast<std::size_t>(p - buf);
     });
