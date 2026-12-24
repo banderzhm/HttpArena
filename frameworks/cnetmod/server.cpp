@@ -701,25 +701,26 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
   request.resp()
       .set_status(http::status::ok)
       .set_header("Content-Type", "text/html; charset=utf-8");
-  (void)request.resp().generate_body([&](std::string &html) {
-    html.reserve(rows.size() * 140U + 256U);
-    html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
-                "<body><table><tr><th>id</th><th>message</th></tr>");
-    std::array<char, 32> id_buf{};
-    for (const auto &[id, message] : rows) {
-      html.append("<tr><td>");
-      const auto [end, ec] =
-          std::to_chars(id_buf.data(), id_buf.data() + id_buf.size(), id);
-      if (ec == std::errc{})
-        html.append(id_buf.data(),
-                    static_cast<std::size_t>(end - id_buf.data()));
-      html.append("</td><td>");
-      append_html_escaped(html, message);
-      html.append("</td></tr>");
-    }
-    html.append("</table></body></html>");
-    return true;
-  });
+  (void)request.resp().generate_body(
+      [&](std::string &html) -> std::expected<void, std::error_code> {
+        html.reserve(rows.size() * 140U + 256U);
+        html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
+                    "<body><table><tr><th>id</th><th>message</th></tr>");
+        std::array<char, 32> id_buf{};
+        for (const auto &[id, message] : rows) {
+          html.append("<tr><td>");
+          const auto [end, ec] =
+              std::to_chars(id_buf.data(), id_buf.data() + id_buf.size(), id);
+          if (ec == std::errc{})
+            html.append(id_buf.data(),
+                        static_cast<std::size_t>(end - id_buf.data()));
+          html.append("</td><td>");
+          append_html_escaped(html, message);
+          html.append("</td></tr>");
+        }
+        html.append("</table></body></html>");
+        return {};
+      });
 }
 
 [[nodiscard]] auto database_item_from_row(const pg::row &row)
@@ -1020,10 +1021,11 @@ void json_response(http::request_context &request,
     cn::set_compressed_body_sync(request, std::string_view{json_buf},
                                  json_compress_opts);
   } else {
-    (void)request.resp().generate_body([&](std::string &out) {
-      write_json(out);
-      return true;
-    });
+    (void)request.resp().generate_body(
+        [&](std::string &out) -> std::expected<void, std::error_code> {
+          write_json(out);
+          return {};
+        });
   }
 }
 
