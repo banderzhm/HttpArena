@@ -923,6 +923,7 @@ void baseline(http::request_context &request) {
 struct prepared_json_item {
   std::string pre_total; // {"id":...,"rating":{...},"total":
   std::int64_t price_x_qty{};
+  std::size_t prefix_max_bytes{};
 };
 
 [[nodiscard]] auto
@@ -931,6 +932,7 @@ prepare_json_items(const std::vector<arena::item> &dataset)
   std::vector<prepared_json_item> out;
   out.reserve(dataset.size());
   simdjson::builder::string_builder sb{1024U};
+  std::size_t cumulative = 48U; // {"items":[ ... ],"count":999}
   for (const auto &src : dataset) {
     sb.clear();
     sb.start_object();
@@ -956,9 +958,11 @@ prepare_json_items(const std::vector<arena::item> &dataset)
     if (sb.view().get(full) == simdjson::SUCCESS && full.size() >= 2U) {
       // Strip trailing "0}" so request path only appends "<total>}"
       full.remove_suffix(2U);
+      cumulative += full.size() + 24U;
       out.push_back(
           {.pre_total = std::string{full},
-           .price_x_qty = src.price * src.quantity});
+           .price_x_qty = src.price * src.quantity,
+           .prefix_max_bytes = cumulative});
     }
   }
   return out;
@@ -977,30 +981,31 @@ void json_response(http::request_context &request,
 
   const auto multiplier = query_integer(request.query_string(), "m", 1);
   const auto count = static_cast<std::size_t>(requested);
+  const auto max_bytes = prepared[count - 1U].prefix_max_bytes;
 
   auto write_json = [&](std::string &out) {
-    if (out.capacity() < 16384U)
-      out.reserve(16384U);
-    out.append("{\"items\":[", 10U);
-    char num_buf[32];
-    for (std::size_t index = 0; index < count; ++index) {
-      if (index != 0)
-        out.push_back(',');
-      const auto &item = prepared[index];
-      out.append(item.pre_total.data(), item.pre_total.size());
-      const auto total = item.price_x_qty * multiplier;
-      const auto [end, _] =
-          std::to_chars(num_buf, num_buf + sizeof(num_buf), total);
-      out.append(num_buf, static_cast<std::size_t>(end - num_buf));
-      out.push_back('}');
-    }
-    out.append("],\"count\":", 10U);
-    {
-      const auto [end, _] =
-          std::to_chars(num_buf, num_buf + sizeof(num_buf), count);
-      out.append(num_buf, static_cast<std::size_t>(end - num_buf));
-    }
-    out.push_back('}');
+    out.resize_and_overwrite(max_bytes, [&](char *buf, std::size_t) noexcept {
+      char *p = buf;
+      std::memcpy(p, "{\"items\":[", 10U);
+      p += 10U;
+      for (std::size_t index = 0; index < count; ++index) {
+        if (index != 0)
+          *p++ = ',';
+        const auto &item = prepared[index];
+        std::memcpy(p, item.pre_total.data(), item.pre_total.size());
+        p += item.pre_total.size();
+        const auto total = item.price_x_qty * multiplier;
+        const auto [end, _] = std::to_chars(p, p + 24, total);
+        p = end;
+        *p++ = '}';
+      }
+      std::memcpy(p, "],\"count\":", 10U);
+      p += 10U;
+      const auto [end, _] = std::to_chars(p, p + 24, count);
+      p = end;
+      *p++ = '}';
+      return static_cast<std::size_t>(p - buf);
+    });
   };
 
   request.resp()
@@ -1261,11 +1266,15 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
   routes.any_sync("/benchmark.BenchmarkService/GetSum",
                   grpc_service.make_http_sync_handler());
   if (websocket) {
-    routes.get("/ws", [](http::request_context &request) -> cn::task<void> {
-      auto accepted = ws::accept_upgrade(request, echo);
+    routes.get_sync("/ws", [](http::request_context &request) {
+      auto accepted = ws::accept_message_upgrade(
+          request,
+          [](ws::opcode op, std::span<const std::byte> payload,
+             ws::message_writer &output) -> std::expected<void, std::error_code> {
+            return output.send(op, payload);
+          });
       if (!accepted)
         request.text(http::status::bad_request, "Bad WebSocket handshake");
-      co_return;
     });
   }
   return routes;
