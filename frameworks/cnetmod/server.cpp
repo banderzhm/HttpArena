@@ -1048,18 +1048,73 @@ void json_response(http::request_context &request,
     write_json(json_buf);
     static const cn::compress_options json_compress_opts{
         .min_size = 256U,
-        .level = 1,
-        .brotli_quality = 1,
-        .prefer_gzip = true,
+        .level = 12,
+        .brotli_quality = 11,
+        .prefer_gzip = false,
+        .cache_capacity = 64U,
     };
     cn::set_compressed_body_sync(request, std::string_view{json_buf},
                                  json_compress_opts);
   } else {
-    (void)request.resp().generate_body(
-        [&](std::string &out) -> std::expected<void, std::error_code> {
-          write_json(out);
-          return {};
-        });
+    struct direct_json_ctx {
+      const prepared_json_item *items;
+      std::size_t count;
+      std::int64_t multiplier;
+    };
+    const direct_json_ctx ctx{prepared.data(), count, multiplier};
+    auto direct_fn = [](char *buf, std::size_t, const void *raw) noexcept
+        -> std::size_t {
+      const auto &c = *static_cast<const direct_json_ctx *>(raw);
+      static constexpr char digits200[201] =
+          "0001020304050607080910111213141516171819"
+          "2021222324252627282930313233343536373839"
+          "4041424344454647484950515253545556575859"
+          "6061626364656667686970717273747576777879"
+          "8081828384858687888990919293949596979899";
+      auto put_int = [](char *p, std::int64_t value) noexcept -> char * {
+        std::uint64_t v = static_cast<std::uint64_t>(value);
+        if (value < 0) {
+          *p++ = '-';
+          v = ~v + 1U;
+        }
+        char tmp[24];
+        char *q = tmp + sizeof(tmp);
+        while (v >= 100U) {
+          const auto idx = static_cast<std::size_t>((v % 100U) * 2U);
+          v /= 100U;
+          *--q = digits200[idx + 1U];
+          *--q = digits200[idx];
+        }
+        if (v >= 10U) {
+          const auto idx = static_cast<std::size_t>(v * 2U);
+          *--q = digits200[idx + 1U];
+          *--q = digits200[idx];
+        } else {
+          *--q = static_cast<char>('0' + v);
+        }
+        const auto len = static_cast<std::size_t>((tmp + sizeof(tmp)) - q);
+        std::memcpy(p, q, len);
+        return p + len;
+      };
+      char *p = buf;
+      std::memcpy(p, "{\"items\":[", 10U);
+      p += 10U;
+      for (std::size_t index = 0; index < c.count; ++index) {
+        if (index != 0)
+          *p++ = ',';
+        const auto &item = c.items[index];
+        std::memcpy(p, item.pre_total.data(), item.pre_total.size());
+        p += item.pre_total.size();
+        p = put_int(p, item.price_x_qty * c.multiplier);
+        *p++ = '}';
+      }
+      std::memcpy(p, "],\"count\":", 10U);
+      p += 10U;
+      p = put_int(p, static_cast<std::int64_t>(c.count));
+      *p++ = '}';
+      return static_cast<std::size_t>(p - buf);
+    };
+    request.resp().set_direct_body_writer(direct_fn, max_bytes, ctx);
   }
 }
 
@@ -1246,7 +1301,7 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
                  co_return;
                }
                if (delay > 0) {
-                 (void)co_await cn::async_timer_wait(
+                 co_await cn::async_sleep_fast(
                      request.io_ctx(), std::chrono::milliseconds{delay});
                }
                respond_integer(request, delay);
