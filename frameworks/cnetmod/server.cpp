@@ -206,10 +206,27 @@ namespace {
 
 [[nodiscard]] auto parse_integer(std::string_view text) noexcept
     -> std::int64_t {
-  std::int64_t value{};
-  const auto [end, error] =
-      std::from_chars(text.data(), text.data() + text.size(), value);
-  return error == std::errc{} && end == text.data() + text.size() ? value : 0;
+  if (text.empty())
+    return 0;
+  const char *p = text.data();
+  const char *const end = p + text.size();
+  bool neg = false;
+  if (*p == '-') {
+    neg = true;
+    ++p;
+    if (p == end)
+      return 0;
+  }
+  std::uint64_t acc = 0;
+  while (p < end) {
+    const unsigned d = static_cast<unsigned char>(*p - '0');
+    if (d > 9U)
+      return 0;
+    acc = acc * 10U + d;
+    ++p;
+  }
+  return neg ? static_cast<std::int64_t>(0ULL - acc)
+             : static_cast<std::int64_t>(acc);
 }
 
 [[nodiscard]] auto sum_query(std::string_view query) noexcept -> std::int64_t {
