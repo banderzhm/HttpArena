@@ -5,9 +5,10 @@ set -euo pipefail
 # Works both locally in WSL (with gcannon/h2load if present) and inside a minimal
 # Ubuntu Docker build stage (falling back to curl + python3).
 
-SERVER_BIN="${1:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir>}"
-H3_BIN="${2:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir>}"
-PROF_DIR="${3:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir>}"
+SERVER_BIN="${1:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir> [h3-pgo-client]}"
+H3_BIN="${2:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir> [h3-pgo-client]}"
+PROF_DIR="${3:?usage: pgo-train.sh <cnetmod-httparena> <cnetmod-httparena-h3> <profraw-dir> [h3-pgo-client]}"
+H3_CLIENT_BIN="${4:-}"
 
 mkdir -p "$PROF_DIR"
 rm -f "$PROF_DIR"/*.profraw
@@ -34,7 +35,7 @@ for i in range(1, 51):
 with open("/data/dataset.json", "w") as f:
     json.dump(items, f)
 with open("/data/static/sample.txt", "wb") as f:
-    raw = b"0123456789abcdef" * 1024
+    raw = bytes((i * 131 + (i >> 3)) & 0xFF for i in range(24576))
     f.write(raw)
 import gzip
 with open("/data/static/sample.txt.gz", "wb") as f:
@@ -229,6 +230,17 @@ if [ -n "$H2LOAD_BIN" ]; then
     "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 "http://127.0.0.1:8082/json/50?m=2" >/dev/null 2>&1 || true
     "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 "https://127.0.0.1:8443/baseline2?a=1&b=2" >/dev/null 2>&1 || true
     "$H2LOAD_BIN" -n 12000 -c 32 -m 32 -t 4 -H "Accept-Encoding: gzip" "https://127.0.0.1:8443/static/sample.txt" >/dev/null 2>&1 || true
+fi
+
+# Exercise HTTP/3 + QUIC + QPACK + Static Files against cnetmod-httparena-h3.
+# Redirect client LLVM_PROFILE_FILE to /dev/null so only server-h3 counters are recorded.
+if [ -n "$H3_CLIENT_BIN" ] && [ -x "$H3_CLIENT_BIN" ]; then
+    LLVM_PROFILE_FILE=/dev/null "$H3_CLIENT_BIN" 8443 4 800 400 || true
+elif [ -x /home/benchmark-tools/nghttp2-h3-169-build/src/h2load ]; then
+    /home/benchmark-tools/nghttp2-h3-169-build/src/h2load --alpn-list=h3 -n 8000 -c 16 -m 32 -t 4 \
+        "https://127.0.0.1:8443/baseline2?a=1&b=2" >/dev/null 2>&1 || true
+    /home/benchmark-tools/nghttp2-h3-169-build/src/h2load --alpn-list=h3 -n 4000 -c 16 -m 16 -t 4 \
+        -H "Accept-Encoding: gzip" "https://127.0.0.1:8443/static/sample.txt" >/dev/null 2>&1 || true
 fi
 
 # Graceful shutdown so LLVM writes .profraw files via atexit

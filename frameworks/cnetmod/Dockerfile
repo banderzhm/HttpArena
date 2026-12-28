@@ -20,12 +20,12 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
 WORKDIR /src
 RUN git clone --filter=blob:none \
         https://github.com/banderzhm/cnetmod.git /src/cnetmod \
-    && git -C /src/cnetmod checkout a18d9aa81297c62a2fa0278cbcdbe9e4f4413e34 \
+    && git -C /src/cnetmod checkout 43fa61c6e9af4716e1754a08dafc4889d02d48f5 \
     && git -C /src/cnetmod submodule update --init --depth 1 \
         3rdparty/boringssl 3rdparty/mimalloc 3rdparty/pfr \
         3rdparty/simdjson 3rdparty/spdlog 3rdparty/stdexec
 
-COPY CMakeLists.txt server.cpp pgo-train.sh /src/entry/
+COPY CMakeLists.txt server.cpp h3_pgo_client.cpp pgo-train.sh /src/entry/
 WORKDIR /src/entry
 
 ARG HTTPARENA_ENABLE_PGO=1
@@ -42,13 +42,14 @@ RUN if [ "$HTTPARENA_ENABLE_PGO" = "1" ]; then \
             -DHTTPARENA_PGO_MODE=GENERATE \
             -DHTTPARENA_PGO_PROFILE_PATH=/tmp/pgo-profraw \
         && cmake --build build-pgo-gen \
-            --target cnetmod-httparena cnetmod-httparena-h3 \
+            --target cnetmod-httparena cnetmod-httparena-h3 cnetmod-httparena-h3-pgo-client \
             --parallel "$(nproc)" \
         && sed -i 's/\r$//' /src/entry/pgo-train.sh \
         && bash /src/entry/pgo-train.sh \
             /src/entry/build-pgo-gen/cnetmod-httparena \
             /src/entry/build-pgo-gen/cnetmod-httparena-h3 \
             /tmp/pgo-profraw \
+            /src/entry/build-pgo-gen/cnetmod-httparena-h3-pgo-client \
         && llvm-profdata-23 merge -output=/tmp/cnetmod.profdata /tmp/pgo-profraw/*.profraw \
         && rm -rf build-pgo-gen /tmp/pgo-profraw \
         && cmake -S . -B build -G Ninja \

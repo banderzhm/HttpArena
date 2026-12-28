@@ -71,11 +71,21 @@ add_executable(cnetmod-httparena-h3
 target_link_libraries(cnetmod-httparena-h3 PRIVATE cnetmod::http)
 cnetmod_enable_mimalloc(cnetmod-httparena-h3)
 
+if(HTTPARENA_PGO_MODE STREQUAL "GENERATE")
+    add_executable(cnetmod-httparena-h3-pgo-client h3_pgo_client.cpp)
+    target_link_libraries(cnetmod-httparena-h3-pgo-client PRIVATE cnetmod::http)
+    cnetmod_enable_mimalloc(cnetmod-httparena-h3-pgo-client)
+endif()
+
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_compile_options(httparena_simdjson PRIVATE
         -stdlib=libc++ -O3 -DNDEBUG -march=native
         -flto=thin)
-    foreach(target cnetmod-httparena cnetmod-httparena-h3)
+    set(httparena_targets cnetmod-httparena cnetmod-httparena-h3)
+    if(TARGET cnetmod-httparena-h3-pgo-client)
+        list(APPEND httparena_targets cnetmod-httparena-h3-pgo-client)
+    endif()
+    foreach(target ${httparena_targets})
         target_compile_options(${target} PRIVATE
             -O3 -DNDEBUG -march=native
             -flto=thin)
