@@ -1136,31 +1136,33 @@ void json_response(http::request_context &request,
 }
 
 void write_reordered_json(simdjson::dom::element element, std::uint64_t k,
-                          simdjson::builder::string_builder &out) {
+                          simdjson::builder::string_builder &out,
+                          std::vector<simdjson::dom::element> &scratch) {
   switch (element.type()) {
   case simdjson::dom::element_type::ARRAY: {
     simdjson::dom::array arr{};
     if (element.get_array().get(arr))
       return;
-    std::vector<simdjson::dom::element> items;
-    items.reserve(arr.size());
+    const auto base = scratch.size();
     for (auto child : arr)
-      items.push_back(child);
-    if (items.size() >= 2U) {
-      std::reverse(items.begin(), items.end());
-      const auto shift = static_cast<std::size_t>(k % items.size());
-      if (shift > 0U)
-        std::rotate(items.begin(), items.end() - static_cast<std::ptrdiff_t>(shift),
-                    items.end());
-    }
+      scratch.push_back(child);
+    const auto n = scratch.size() - base;
     out.start_array();
-    bool first = true;
-    for (const auto &child : items) {
-      if (!first)
-        out.append_comma();
-      first = false;
-      write_reordered_json(child, k, out);
+    if (n == 1U) {
+      write_reordered_json(scratch[base], k, out, scratch);
+    } else if (n >= 2U) {
+      // Equivalent to reverse(items) followed by right-rotate(k % n):
+      // c[i] = a[(shift - 1 - i + n) % n].
+      const auto shift = static_cast<std::size_t>(k % n);
+      std::size_t pos = shift == 0U ? (n - 1U) : (shift - 1U);
+      for (std::size_t i = 0; i < n; ++i) {
+        if (i != 0U)
+          out.append_comma();
+        write_reordered_json(scratch[base + pos], k, out, scratch);
+        pos = pos == 0U ? (n - 1U) : (pos - 1U);
+      }
     }
+    scratch.resize(base);
     out.end_array();
     break;
   }
@@ -1176,7 +1178,7 @@ void write_reordered_json(simdjson::dom::element element, std::uint64_t k,
       first = false;
       out.escape_and_append_with_quotes(field.key);
       out.append_colon();
-      write_reordered_json(field.value, k, out);
+      write_reordered_json(field.value, k, out, scratch);
     }
     out.end_object();
     break;
@@ -1235,9 +1237,13 @@ void json_roundtrip(http::request_context &request) {
 
   thread_local simdjson::dom::parser parser;
   thread_local std::string padded_buf;
-  padded_buf.resize(body.size() + simdjson::SIMDJSON_PADDING);
-  std::memcpy(padded_buf.data(), body.data(), body.size());
-  std::memset(padded_buf.data() + body.size(), 0, simdjson::SIMDJSON_PADDING);
+  padded_buf.resize_and_overwrite(
+      body.size() + simdjson::SIMDJSON_PADDING,
+      [&](char *dst, std::size_t) noexcept {
+        std::memcpy(dst, body.data(), body.size());
+        std::memset(dst + body.size(), 0, simdjson::SIMDJSON_PADDING);
+        return body.size() + simdjson::SIMDJSON_PADDING;
+      });
 
   simdjson::dom::element root{};
   const auto parse_err =
@@ -1250,8 +1256,10 @@ void json_roundtrip(http::request_context &request) {
   }
 
   thread_local simdjson::builder::string_builder out{65536U};
+  thread_local std::vector<simdjson::dom::element> array_scratch;
   out.clear();
-  write_reordered_json(root, k, out);
+  array_scratch.clear();
+  write_reordered_json(root, k, out, array_scratch);
   std::string_view payload;
   if (out.view().get(payload)) {
     request.text(http::status::internal_server_error, "serialization failed");
@@ -1259,7 +1267,7 @@ void json_roundtrip(http::request_context &request) {
   }
   request.resp()
       .set_status(http::status::ok)
-      .set_header("Content-Type", "application/json")
+      .set_content_type("application/json")
       .set_body(payload);
 }
 
@@ -1306,23 +1314,24 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
                   });
   routes.get_sync("/baseline11", baseline);
   routes.post_sync("/baseline11", baseline);
-  routes.get_sync("/baseline2", baseline);
+  routes.get_sync("/baseline2", [](http::request_context &request) {
+    baseline(request);
+    request.resp().set_omit_h2_content_length(true);
+  });
   routes.get_sync("/pipeline", [](http::request_context &request) {
     request.text(http::status::ok, "ok");
   });
-  routes.get("/delay/:ms",
-             [](http::request_context &request) -> cn::task<void> {
-               const auto delay = parse_integer(request.param("ms"));
-               if (delay < 0 || delay > 60'000) {
-                 request.text(http::status::bad_request, "invalid delay");
-                 co_return;
-               }
-               if (delay > 0) {
-                 co_await cn::async_sleep_fast(
-                     request.io_ctx(), std::chrono::milliseconds{delay});
-               }
-               respond_integer(request, delay);
-             });
+  routes.get_sync("/delay/:ms", [](http::request_context &request) {
+    const auto delay = parse_integer(request.param("ms"));
+    if (delay < 0 || delay > 60'000) {
+      request.text(http::status::bad_request, "invalid delay");
+      return;
+    }
+    respond_integer(request, delay);
+    if (delay > 0) {
+      request.resp().set_response_delay(std::chrono::milliseconds{delay});
+    }
+  });
 
   routes.get_sync("/json/:count",
                   [&dataset](http::request_context &request) {
@@ -1337,8 +1346,8 @@ auto make_router(grpc::service_router &grpc_service, bool websocket,
   routes.post_sync("/echo", [](http::request_context &request) {
     request.resp()
         .set_status(http::status::ok)
-        .set_header("Content-Type", "application/octet-stream")
-        .set_body(request.body());
+        .set_content_type("application/octet-stream")
+        .set_borrowed_body(request.body(), {});
   });
   routes.post_sync("/json", json_roundtrip);
   routes.get("/async-db",
