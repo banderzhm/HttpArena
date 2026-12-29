@@ -20,7 +20,7 @@ RUN curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
 WORKDIR /src
 RUN git clone --filter=blob:none \
         https://github.com/banderzhm/cnetmod.git /src/cnetmod \
-    && git -C /src/cnetmod checkout 1a20127ad312db921a7b6fed8beaa738e461addb \
+    && git -C /src/cnetmod checkout a842cb874206db97d363c96bd7de8ab947f6ba51 \
     && git -C /src/cnetmod submodule update --init --depth 1 \
         3rdparty/boringssl 3rdparty/mimalloc 3rdparty/pfr \
         3rdparty/simdjson 3rdparty/spdlog 3rdparty/stdexec
