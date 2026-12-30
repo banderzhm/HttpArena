@@ -627,7 +627,7 @@ auto async_database(http::request_context &request, postgres_shards &database)
            pg::param_value::from_int(limit)}),
       on_row);
   if (result.is_err()) {
-    respond_database_result(request);
+    request.text(http::status::service_unavailable, "database query failed");
     co_return;
   }
 
@@ -831,17 +831,25 @@ auto api_item_update(http::request_context &request, postgres_shards &database,
   }
   const auto id = parse_integer(request.param("id"));
   auto *pool = database.for_context(request.io_ctx());
-  if (pool != nullptr) {
-    auto lease = co_await pool->acquire();
-    if (lease) {
-      (void)co_await lease->get().execute(pg::with_params(
-          "UPDATE items SET name = $1, price = $2, quantity = $3 "
-          "WHERE id = $4",
-          {pg::param_value::from_string(std::move(input->name)),
-           pg::param_value::from_int(input->price),
-           pg::param_value::from_int(input->quantity),
-           pg::param_value::from_int(id)}));
-    }
+  if (pool == nullptr) {
+    request.text(http::status::service_unavailable, "database unavailable");
+    co_return;
+  }
+  auto lease = co_await pool->acquire();
+  if (!lease) {
+    request.text(http::status::service_unavailable, "database pool busy");
+    co_return;
+  }
+  auto update_res = co_await lease->get().execute(pg::with_params(
+      "UPDATE items SET name = $1, price = $2, quantity = $3 "
+      "WHERE id = $4",
+      {pg::param_value::from_string(std::move(input->name)),
+       pg::param_value::from_int(input->price),
+       pg::param_value::from_int(input->quantity),
+       pg::param_value::from_int(id)}));
+  if (update_res.is_err()) {
+    request.text(http::status::internal_server_error, "database update failed");
+    co_return;
   }
   // Clear L2 first so a concurrent L1 miss cannot refill L1 from a stale L2.
   co_await cache.erase(request.io_ctx(), std::format("httparena:item:{}", id));
