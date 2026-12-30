@@ -25,7 +25,7 @@ RUN git clone --filter=blob:none \
         3rdparty/boringssl 3rdparty/mimalloc 3rdparty/pfr \
         3rdparty/simdjson 3rdparty/spdlog 3rdparty/stdexec
 
-COPY CMakeLists.txt server.cpp h3_pgo_client.cpp pgo-train.sh /src/entry/
+COPY CMakeLists.txt server.cpp arena_h3_server.cpp h3_pgo_client.cpp pgo-train.sh /src/entry/
 WORKDIR /src/entry
 
 ARG HTTPARENA_ENABLE_PGO=1

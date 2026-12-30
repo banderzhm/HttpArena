@@ -66,8 +66,7 @@ target_link_libraries(cnetmod-httparena PRIVATE
     httparena_simdjson)
 cnetmod_enable_mimalloc(cnetmod-httparena)
 
-add_executable(cnetmod-httparena-h3
-    "${CNETMOD_SOURCE_DIR}/testing/bench/arena_h3_server.cpp")
+add_executable(cnetmod-httparena-h3 arena_h3_server.cpp)
 target_link_libraries(cnetmod-httparena-h3 PRIVATE cnetmod::http)
 cnetmod_enable_mimalloc(cnetmod-httparena-h3)
 

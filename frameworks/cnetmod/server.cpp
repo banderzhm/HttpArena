@@ -217,10 +217,13 @@ namespace {
     if (p == end)
       return 0;
   }
+  const std::uint64_t limit =
+      neg ? (static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) + 1ULL)
+          : static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   std::uint64_t acc = 0;
   while (p < end) {
     const unsigned d = static_cast<unsigned char>(*p - '0');
-    if (d > 9U)
+    if (d > 9U || acc > (limit - d) / 10U)
       return 0;
     acc = acc * 10U + d;
     ++p;
