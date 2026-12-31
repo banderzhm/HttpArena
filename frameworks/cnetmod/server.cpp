@@ -1320,7 +1320,7 @@ void json_response(http::request_context &request,
         .min_size = 256U,
         .level = 1,
         .brotli_quality = 1,
-        .prefer_gzip = true,
+        .prefer_gzip = false,
         .cache_capacity = 0U,
     };
     cn::set_compressed_body_sync(request, body, json_compress_opts);
