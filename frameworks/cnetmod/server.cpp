@@ -2,7 +2,9 @@
 #include <cnetmod/json.hpp>
 #include <simdjson.h>
 #include <csignal>
-#if defined(__SSE2__)
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
 #ifdef __linux__
@@ -866,6 +868,117 @@ private:
   }
 };
 
+[[nodiscard]] inline auto write_int64_raw(char *w, std::int64_t value) noexcept
+    -> char * {
+  const auto [end, ec] = std::to_chars(w, w + 32, value);
+  return ec == std::errc{} ? end : w;
+}
+
+[[nodiscard]] inline auto write_html_escaped_raw(char *w,
+                                                 std::string_view text) noexcept
+    -> char * {
+  const char *p = text.data();
+  const std::size_t n = text.size();
+  std::size_t start = 0;
+  std::size_t i = 0;
+#if defined(__AVX2__)
+  const __m256i v_amp256 = _mm256_set1_epi8('&');
+  const __m256i v_lt256 = _mm256_set1_epi8('<');
+  const __m256i v_gt256 = _mm256_set1_epi8('>');
+  const __m256i v_quot256 = _mm256_set1_epi8('"');
+  const __m256i v_apos256 = _mm256_set1_epi8('\'');
+#endif
+#if defined(__SSE2__)
+  const __m128i v_amp = _mm_set1_epi8('&');
+  const __m128i v_lt = _mm_set1_epi8('<');
+  const __m128i v_gt = _mm_set1_epi8('>');
+  const __m128i v_quot = _mm_set1_epi8('"');
+  const __m128i v_apos = _mm_set1_epi8('\'');
+#endif
+  while (i < n) {
+#if defined(__AVX2__)
+    while (i + 32U <= n) {
+      const __m256i chunk =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+      const __m256i m1 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_amp256),
+                                         _mm256_cmpeq_epi8(chunk, v_lt256));
+      const __m256i m2 = _mm256_or_si256(_mm256_cmpeq_epi8(chunk, v_gt256),
+                                         _mm256_cmpeq_epi8(chunk, v_quot256));
+      const __m256i m3 = _mm256_cmpeq_epi8(chunk, v_apos256);
+      const unsigned mask = static_cast<unsigned>(
+          _mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(m1, m2), m3)));
+      if (mask != 0U) {
+        i += static_cast<std::size_t>(std::countr_zero(mask));
+        break;
+      }
+      i += 32U;
+    }
+    if (i >= n)
+      break;
+#endif
+#if defined(__SSE2__)
+    while (i + 16U <= n) {
+      const __m128i chunk =
+          _mm_loadu_si128(reinterpret_cast<const __m128i *>(p + i));
+      const __m128i m1 =
+          _mm_or_si128(_mm_cmpeq_epi8(chunk, v_amp), _mm_cmpeq_epi8(chunk, v_lt));
+      const __m128i m2 =
+          _mm_or_si128(_mm_cmpeq_epi8(chunk, v_gt), _mm_cmpeq_epi8(chunk, v_quot));
+      const __m128i m3 = _mm_cmpeq_epi8(chunk, v_apos);
+      const unsigned mask = static_cast<unsigned>(
+          _mm_movemask_epi8(_mm_or_si128(_mm_or_si128(m1, m2), m3)));
+      if (mask != 0U) {
+        i += static_cast<std::size_t>(std::countr_zero(mask));
+        break;
+      }
+      i += 16U;
+    }
+    if (i >= n)
+      break;
+#endif
+    const char *rep = nullptr;
+    std::size_t rep_len = 0;
+    switch (p[i]) {
+    case '&':
+      rep = "&amp;";
+      rep_len = 5U;
+      break;
+    case '<':
+      rep = "&lt;";
+      rep_len = 4U;
+      break;
+    case '>':
+      rep = "&gt;";
+      rep_len = 4U;
+      break;
+    case '"':
+      rep = "&quot;";
+      rep_len = 6U;
+      break;
+    case '\'':
+      rep = "&#x27;";
+      rep_len = 6U;
+      break;
+    default:
+      ++i;
+      continue;
+    }
+    if (i > start) {
+      std::memcpy(w, p + start, i - start);
+      w += (i - start);
+    }
+    std::memcpy(w, rep, rep_len);
+    w += rep_len;
+    ++i;
+    start = i;
+  }
+  if (start < n) {
+    std::memcpy(w, p + start, n - start);
+    w += (n - start);
+  }
+  return w;
+}
+
 auto fortunes_handler(http::request_context &request, postgres_shards &database)
     -> cn::task<void> {
   auto *pool = database.for_context(request.io_ctx());
@@ -877,10 +990,12 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
   pooled_string_arena arena{8192U};
   pooled_fortune_refs refs_guard;
   auto &refs = refs_guard.vec;
+  std::size_t total_msg_bytes = 0U;
 
   auto on_row = [&](pg::raw_row_view row) {
     if (row.size() < 2U || !row[0] || !row[1])
       return;
+    total_msg_bytes += row[1]->size();
     refs.emplace_back(parse_integer(*row[0]), arena.append(*row[1]));
   };
 
@@ -891,8 +1006,10 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
     co_return;
   }
 
-  refs.emplace_back(
-      0, arena.append("Additional fortune added at request time."));
+  constexpr std::string_view extra_msg =
+      "Additional fortune added at request time.";
+  total_msg_bytes += extra_msg.size();
+  refs.emplace_back(0, arena.append(extra_msg));
 
   std::ranges::sort(refs, [&](const auto &lhs, const auto &rhs) noexcept {
     return arena.view(lhs.second) < arena.view(rhs.second);
@@ -903,17 +1020,32 @@ auto fortunes_handler(http::request_context &request, postgres_shards &database)
       .set_content_type("text/html; charset=utf-8");
   (void)request.resp().generate_body(
       [&](std::string &html) -> std::expected<void, std::error_code> {
-        html.reserve(refs.size() * 140U + 256U);
-        html.append("<!DOCTYPE html><html><head><title>Fortunes</title></head>"
-                    "<body><table><tr><th>id</th><th>message</th></tr>");
-        for (const auto &[id, ref] : refs) {
-          html.append("<tr><td>", 8U);
-          append_int64(html, id);
-          html.append("</td><td>", 9U);
-          append_html_escaped(html, arena.view(ref));
-          html.append("</td></tr>", 10U);
-        }
-        html.append("</table></body></html>", 22U);
+        constexpr std::string_view kPrefix =
+            "<!DOCTYPE html><html><head><title>Fortunes</title></head>"
+            "<body><table><tr><th>id</th><th>message</th></tr>";
+        constexpr std::string_view kSuffix = "</table></body></html>";
+        const std::size_t max_bytes =
+            kPrefix.size() + kSuffix.size() + refs.size() * 64U +
+            total_msg_bytes * 6U;
+        html.resize_and_overwrite(
+            max_bytes, [&](char *dst, std::size_t) noexcept -> std::size_t {
+              char *w = dst;
+              std::memcpy(w, kPrefix.data(), kPrefix.size());
+              w += kPrefix.size();
+              for (const auto &[id, ref] : refs) {
+                std::memcpy(w, "<tr><td>", 8U);
+                w += 8U;
+                w = write_int64_raw(w, id);
+                std::memcpy(w, "</td><td>", 9U);
+                w += 9U;
+                w = write_html_escaped_raw(w, arena.view(ref));
+                std::memcpy(w, "</td></tr>", 10U);
+                w += 10U;
+              }
+              std::memcpy(w, kSuffix.data(), kSuffix.size());
+              w += kSuffix.size();
+              return static_cast<std::size_t>(w - dst);
+            });
         return {};
       });
 }
@@ -1123,45 +1255,6 @@ void baseline(http::request_context &request) {
 }
 
 
-void write_dataset_json(std::string &out,
-                        const std::vector<arena::item> &dataset,
-                        std::size_t count, std::int64_t multiplier) {
-  out.reserve(count * 208U + 64U);
-  out.append("{\"items\":[", 10U);
-  for (std::size_t index = 0; index < count; ++index) {
-    if (index != 0U)
-      out.push_back(',');
-    const auto &src = dataset[index];
-    out.append("{\"id\":", 6U);
-    append_int64(out, src.id);
-    out.append(",\"name\":", 8U);
-    append_json_escaped(out, src.name);
-    out.append(",\"category\":", 12U);
-    append_json_escaped(out, src.category);
-    out.append(",\"price\":", 9U);
-    append_int64(out, src.price);
-    out.append(",\"quantity\":", 12U);
-    append_int64(out, src.quantity);
-    out.append(src.active ? ",\"active\":true,\"tags\":["
-                          : ",\"active\":false,\"tags\":[");
-    for (std::size_t ti = 0; ti < src.tags.size(); ++ti) {
-      if (ti != 0U)
-        out.push_back(',');
-      append_json_escaped(out, src.tags[ti]);
-    }
-    out.append("],\"rating\":{\"score\":", 20U);
-    append_int64(out, src.rating_value.score);
-    out.append(",\"count\":", 9U);
-    append_int64(out, src.rating_value.count);
-    out.append("},\"total\":", 10U);
-    append_int64(out, src.price * src.quantity * multiplier);
-    out.push_back('}');
-  }
-  out.append("],\"count\":", 10U);
-  append_int64(out, static_cast<std::int64_t>(count));
-  out.push_back('}');
-}
-
 void json_response(http::request_context &request,
                    const std::vector<arena::item> &dataset,
                    bool allow_compress = false) {
@@ -1175,34 +1268,69 @@ void json_response(http::request_context &request,
   const auto multiplier = query_integer(request.query_string(), "m", 1);
   const auto count = static_cast<std::size_t>(requested);
 
+  thread_local simdjson::builder::string_builder sb{16384U};
+  sb.clear();
+  sb.start_object();
+  sb.escape_and_append_with_quotes("items");
+  sb.append_colon();
+  sb.start_array();
+  for (std::size_t index = 0; index < count; ++index) {
+    if (index != 0U)
+      sb.append_comma();
+    const auto &src = dataset[index];
+    sb.start_object();
+    sb.append_key_value("id", src.id);
+    sb.append_comma();
+    sb.append_key_value("name", std::string_view{src.name});
+    sb.append_comma();
+    sb.append_key_value("category", std::string_view{src.category});
+    sb.append_comma();
+    sb.append_key_value("price", src.price);
+    sb.append_comma();
+    sb.append_key_value("quantity", src.quantity);
+    sb.append_comma();
+    sb.append_key_value("active", src.active);
+    sb.append_comma();
+    sb.append_key_value("tags", std::span<const std::string>{src.tags});
+    sb.append_comma();
+    sb.append_key_value("rating", src.rating_value);
+    sb.append_comma();
+    sb.append_key_value("total", src.price * src.quantity * multiplier);
+    sb.end_object();
+  }
+  sb.end_array();
+  sb.append_comma();
+  sb.append_key_value("count", static_cast<std::int64_t>(count));
+  sb.end_object();
+
+  std::string_view body;
+  if (sb.view().get(body) != simdjson::SUCCESS) {
+    request.text(http::status::internal_server_error,
+                 "json serialization failed");
+    return;
+  }
+
   request.resp()
       .set_status(http::status::ok)
       .set_content_type("application/json");
   const bool want_compress =
       allow_compress && !request.get_header("Accept-Encoding").empty();
   if (want_compress) {
-    thread_local std::string json_buf;
-    json_buf.clear();
-    write_dataset_json(json_buf, dataset, count, multiplier);
     static const cn::compress_options json_compress_opts{
         .min_size = 256U,
         .level = 1,
         .brotli_quality = 1,
-        .prefer_gzip = true,
+        .prefer_gzip = false,
         .cache_capacity = 0U,
     };
-    cn::set_compressed_body_sync(request, json_buf, json_compress_opts);
+    cn::set_compressed_body_sync(request, body, json_compress_opts);
   } else {
-    (void)request.resp().generate_body(
-        [&](std::string &out) -> std::expected<void, std::error_code> {
-          write_dataset_json(out, dataset, count, multiplier);
-          return {};
-        });
+    request.resp().set_body(body);
   }
 }
 
 void write_reordered_dom_json(simdjson::dom::element element, std::uint64_t k,
-                              std::string &out,
+                              simdjson::builder::string_builder &out,
                               std::vector<simdjson::dom::element> &scratch) {
   switch (element.type()) {
   case simdjson::dom::element_type::ARRAY: {
@@ -1213,7 +1341,7 @@ void write_reordered_dom_json(simdjson::dom::element element, std::uint64_t k,
     for (auto child : arr)
       scratch.push_back(child);
     const auto n = scratch.size() - base;
-    out.push_back('[');
+    out.start_array();
     if (n == 1U) {
       write_reordered_dom_json(scratch[base], k, out, scratch);
     } else if (n >= 2U) {
@@ -1221,72 +1349,64 @@ void write_reordered_dom_json(simdjson::dom::element element, std::uint64_t k,
       std::size_t pos = shift == 0U ? (n - 1U) : (shift - 1U);
       for (std::size_t i = 0; i < n; ++i) {
         if (i != 0U)
-          out.push_back(',');
+          out.append_comma();
         write_reordered_dom_json(scratch[base + pos], k, out, scratch);
         pos = pos == 0U ? (n - 1U) : (pos - 1U);
       }
     }
     scratch.resize(base);
-    out.push_back(']');
+    out.end_array();
     break;
   }
   case simdjson::dom::element_type::OBJECT: {
     simdjson::dom::object obj{};
     if (element.get_object().get(obj))
       return;
-    out.push_back('{');
+    out.start_object();
     bool first = true;
     for (const auto &field : obj) {
       if (!first)
-        out.push_back(',');
+        out.append_comma();
       first = false;
-      append_json_escaped(out, field.key);
-      out.push_back(':');
+      out.escape_and_append_with_quotes(field.key);
+      out.append_colon();
       write_reordered_dom_json(field.value, k, out, scratch);
     }
-    out.push_back('}');
+    out.end_object();
     break;
   }
   case simdjson::dom::element_type::INT64: {
     std::int64_t val{};
     if (!element.get_int64().get(val))
-      append_int64(out, val);
+      out.append(val);
     break;
   }
   case simdjson::dom::element_type::UINT64: {
     std::uint64_t val{};
-    if (!element.get_uint64().get(val)) {
-      char buf[32];
-      const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), val);
-      if (ec == std::errc{})
-        out.append(buf, static_cast<std::size_t>(end - buf));
-    }
+    if (!element.get_uint64().get(val))
+      out.append(val);
     break;
   }
   case simdjson::dom::element_type::DOUBLE: {
     double val{};
-    if (!element.get_double().get(val)) {
-      char buf[64];
-      const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), val);
-      if (ec == std::errc{})
-        out.append(buf, static_cast<std::size_t>(end - buf));
-    }
+    if (!element.get_double().get(val))
+      out.append(val);
     break;
   }
   case simdjson::dom::element_type::STRING: {
     std::string_view val{};
     if (!element.get_string().get(val))
-      append_json_escaped(out, val);
+      out.escape_and_append_with_quotes(val);
     break;
   }
   case simdjson::dom::element_type::BOOL: {
     bool val{};
     if (!element.get_bool().get(val))
-      out.append(val ? "true" : "false");
+      out.append(val);
     break;
   }
   case simdjson::dom::element_type::NULL_VALUE:
-    out.append("null", 4U);
+    out.append_null();
     break;
   default:
     break;
@@ -1327,18 +1447,20 @@ void json_roundtrip(http::request_context &request) {
     return;
   }
 
+  thread_local simdjson::builder::string_builder out{65536U};
   thread_local std::vector<simdjson::dom::element> array_scratch;
+  out.clear();
   array_scratch.clear();
-
+  write_reordered_dom_json(root, k, out, array_scratch);
+  std::string_view payload;
+  if (out.view().get(payload)) {
+    request.text(http::status::internal_server_error, "serialization failed");
+    return;
+  }
   request.resp()
       .set_status(http::status::ok)
-      .set_content_type("application/json");
-  (void)request.resp().generate_body(
-      [&](std::string &out) -> std::expected<void, std::error_code> {
-        out.reserve(body.size() + 64U);
-        write_reordered_dom_json(root, k, out, array_scratch);
-        return {};
-      });
+      .set_content_type("application/json")
+      .set_body(payload);
 }
 
 auto get_sum(std::span<const std::byte> payload)
